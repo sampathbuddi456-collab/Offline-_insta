@@ -14,21 +14,108 @@
         app:surface_type="texture_view"
         app:use_controller="false" />
 
-    <TextView
-        android:id="@+id/reel_info_text"
+    <!-- Right-side Instagram-style quick controls (positioned above the bottom-right Instagram toggle) -->
+    <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_gravity="bottom|start"
-        android:layout_marginStart="14dp"
-        android:layout_marginBottom="16dp"
-        android:background="#88000000"
-        android:paddingStart="10dp"
-        android:paddingTop="4dp"
-        android:paddingEnd="10dp"
-        android:paddingBottom="4dp"
-        android:text="#1 • 0 KB"
-        android:textColor="#FFFFFF"
-        android:textSize="12sp" />
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="14dp"
+        android:layout_marginBottom="92dp"
+        android:gravity="center_horizontal"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/btn_reel_mute"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_marginBottom="12dp"
+            android:background="#991A1A1A"
+            android:gravity="center"
+            android:text="🔊"
+            android:textColor="#FFFFFF"
+            android:textSize="18sp" />
+
+        <TextView
+            android:id="@+id/btn_reel_speed"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_marginBottom="12dp"
+            android:background="#991A1A1A"
+            android:gravity="center"
+            android:text="1x"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btn_reel_rewind"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="#991A1A1A"
+            android:gravity="center"
+            android:text="-5s"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Bottom Reel metadata, timestamp & scrubber bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:orientation="vertical"
+        android:paddingBottom="6dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:paddingBottom="4dp">
+
+            <TextView
+                android:id="@+id/reel_info_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="#88000000"
+                android:paddingStart="8dp"
+                android:paddingTop="3dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="3dp"
+                android:text="#1 • 0 KB"
+                android:textColor="#FFFFFF"
+                android:textSize="11sp" />
+
+            <TextView
+                android:id="@+id/reel_time_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:background="#88000000"
+                android:paddingStart="8dp"
+                android:paddingTop="3dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="3dp"
+                android:text="0:00 / 0:00"
+                android:textColor="#E0E0E0"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <SeekBar
+            android:id="@+id/reel_seekbar"
+            android:layout_width="match_parent"
+            android:layout_height="22dp"
+            android:max="1000"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:progress="0"
+            android:progressBackgroundTint="#55FFFFFF"
+            android:progressTint="#FFFFFF"
+            android:thumbTint="#FFFFFF" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/paused_badge"
