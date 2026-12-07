@@ -1,0 +1,131 @@
+package com.local.reelcache
+
+import android.content.Context
+import android.net.Uri
+import android.webkit.CookieManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+object ReelCacheManager {
+
+    private const val MAX_CACHE_BYTES = 1024L * 1024L * 1024L // 1 GB limit
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlight = ConcurrentHashMap<String, Boolean>()
+
+    fun getCacheFolder(context: Context): File {
+        val dir = File(context.cacheDir, "reels")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun enqueueDownload(context: Context, rawUrl: String, userAgent: String) {
+        if (!rawUrl.startsWith("http")) return
+        if (!rawUrl.contains(".mp4") && !rawUrl.contains("cdninstagram") && !rawUrl.contains("fbcdn")) return
+
+        val cleanUrl = stripByteRange(rawUrl)
+        val fileId = hashUrlPath(cleanUrl)
+        val targetFile = File(getCacheFolder(context), "$fileId.mp4")
+
+        if (targetFile.exists() && targetFile.length() > 50_000L) return
+        if (inFlight.putIfAbsent(fileId, true) != null) return
+
+        val appContext = context.applicationContext
+        scope.launch {
+            try {
+                val tempFile = File(getCacheFolder(appContext), "$fileId.tmp")
+                val connection = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15000
+                    readTimeout = 20000
+                    setRequestProperty("User-Agent", userAgent)
+                    val cookies = CookieManager.getInstance().getCookie(cleanUrl)
+                    if (!cookies.isNullOrEmpty()) {
+                        setRequestProperty("Cookie", cookies)
+                    }
+                }
+
+                connection.connect()
+                if (connection.responseCode in 200..299) {
+                    connection.inputStream.use { input ->
+                        FileOutputStream(tempFile).use { output ->
+                            input.copyTo(output, bufferSize = 16 * 1024)
+                        }
+                    }
+                    if (tempFile.length() > 50_000L) {
+                        if (targetFile.exists()) targetFile.delete()
+                        tempFile.renameTo(targetFile)
+                        enforceStorageLimit(appContext)
+                    } else {
+                        tempFile.delete()
+                    }
+                }
+                connection.disconnect()
+            } catch (_: Exception) {
+                // Ignore failed or aborted partial streams
+            } finally {
+                inFlight.remove(fileId)
+            }
+        }
+    }
+
+    fun getCachedReels(context: Context): List<File> {
+        val files = getCacheFolder(context).listFiles { file ->
+            file.isFile && file.name.endsWith(".mp4") && file.length() > 50_000L
+        } ?: return emptyList()
+        return files.sortedByDescending { it.lastModified() }
+    }
+
+    fun getTotalSizeMB(context: Context): Double {
+        val bytes = getCachedReels(context).sumOf { it.length() }
+        return bytes / (1024.0 * 1024.0)
+    }
+
+    fun clearAll(context: Context) {
+        getCacheFolder(context).listFiles()?.forEach { it.delete() }
+    }
+
+    private fun enforceStorageLimit(context: Context) {
+        val files = getCachedReels(context).toMutableList()
+        var totalSize = files.sumOf { it.length() }
+        while (totalSize > MAX_CACHE_BYTES && files.isNotEmpty()) {
+            val oldest = files.removeAt(files.size - 1)
+            totalSize -= oldest.length()
+            oldest.delete()
+        }
+    }
+
+    private fun stripByteRange(url: String): String {
+        return try {
+            val uri = Uri.parse(url)
+            val builder = uri.buildUpon().clearQuery()
+            for (name in uri.queryParameterNames) {
+                if (name != "bytestart" && name != "byteend") {
+                    for (value in uri.getQueryParameters(name)) {
+                        builder.appendQueryParameter(name, value)
+                    }
+                }
+            }
+            builder.build().toString()
+        } catch (_: Exception) {
+            url
+        }
+    }
+
+    private fun hashUrlPath(url: String): String {
+        val pathPart = try {
+            Uri.parse(url).path ?: url
+        } catch (_: Exception) {
+            url
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(pathPart.toByteArray())
+        return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+}
