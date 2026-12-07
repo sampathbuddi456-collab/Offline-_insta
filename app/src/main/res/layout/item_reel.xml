@@ -14,7 +14,7 @@
         app:surface_type="texture_view"
         app:use_controller="false" />
 
-    <!-- Right-side Instagram-style quick controls (positioned above the bottom-right Instagram toggle) -->
+    <!-- Right-side Instagram-style quick controls -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -39,23 +39,11 @@
             android:id="@+id/btn_reel_speed"
             android:layout_width="44dp"
             android:layout_height="44dp"
-            android:layout_marginBottom="12dp"
             android:background="#991A1A1A"
             android:gravity="center"
             android:text="1x"
             android:textColor="#FFFFFF"
             android:textSize="13sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/btn_reel_rewind"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:background="#991A1A1A"
-            android:gravity="center"
-            android:text="-5s"
-            android:textColor="#FFFFFF"
-            android:textSize="12sp"
             android:textStyle="bold" />
     </LinearLayout>
 
