@@ -8,6 +8,8 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.webkit.CookieManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,21 +25,25 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 object ReelCacheManager {
 
-    private const val PREFS_NAME = "reel_cache_prefs"
-    private const val KEY_DATA_SAVER = "data_saver_enabled"
     private const val MAX_CACHE_BYTES = 1024L * 1024L * 1024L // 1 GB limit
     private const val MIN_VIDEO_BYTES = 200_000L
     private const val MIN_AUDIO_BYTES = 8_000L
-    private const val MAX_IN_FLIGHT_TRACKS = 4 // Max 2 Reels (video + audio) queued at once
+    private const val NORMAL_MAX_IN_FLIGHT = 4
+    private const val BATCH_MAX_IN_FLIGHT = 16
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val inFlight = ConcurrentHashMap<String, Boolean>()
     private val downloadSemaphore = Semaphore(4)
     private val muxLock = Any()
+
+    private val batchRemaining = AtomicInteger(0)
+    var onBatchProgressListener: ((remaining: Int, newReelSaved: Boolean) -> Unit)? = null
 
     private data class PendingTrack(
         val id: String,
@@ -49,16 +55,32 @@ object ReelCacheManager {
     private val pendingVideos = ConcurrentHashMap<String, PendingTrack>()
     private val pendingAudios = ConcurrentHashMap<String, PendingTrack>()
 
-    fun isDataSaverEnabled(context: Context): Boolean {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_DATA_SAVER, false)
+    fun startBatchPreload(count: Int = 10) {
+        batchRemaining.set(count)
+        notifyBatchProgress(newReelSaved = false)
     }
 
-    fun setDataSaverEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_DATA_SAVER, enabled)
-            .apply()
+    fun stopBatchPreload() {
+        batchRemaining.set(0)
+        notifyBatchProgress(newReelSaved = false)
+    }
+
+    fun getBatchRemaining(): Int = batchRemaining.get()
+
+    private fun notifyBatchProgress(newReelSaved: Boolean) {
+        val rem = batchRemaining.get()
+        mainHandler.post {
+            onBatchProgressListener?.invoke(rem, newReelSaved)
+        }
+    }
+
+    private fun onUniqueReelSaved() {
+        val prev = batchRemaining.get()
+        if (prev > 0) {
+            val updated = (prev - 1).coerceAtLeast(0)
+            batchRemaining.set(updated)
+            notifyBatchProgress(newReelSaved = true)
+        }
     }
 
     fun getCacheFolder(context: Context): File {
@@ -74,10 +96,11 @@ object ReelCacheManager {
     }
 
     fun enqueueDownload(context: Context, rawUrl: String, userAgent: String) {
-        if (isDataSaverEnabled(context)) return
         if (!rawUrl.startsWith("http")) return
         if (!rawUrl.contains(".mp4") && !rawUrl.contains("cdninstagram") && !rawUrl.contains("fbcdn")) return
-        if (inFlight.size >= MAX_IN_FLIGHT_TRACKS) return
+
+        val maxLimit = if (batchRemaining.get() > 0) BATCH_MAX_IN_FLIGHT else NORMAL_MAX_IN_FLIGHT
+        if (inFlight.size >= maxLimit) return
 
         val cleanUrl = stripByteRange(rawUrl)
         val fileId = hashUrlPath(cleanUrl)
@@ -90,8 +113,6 @@ object ReelCacheManager {
         scope.launch {
             try {
                 delay(200)
-                if (isDataSaverEnabled(appContext)) return@launch
-
                 downloadSemaphore.withPermit {
                     val tempFile = File(getTempFolder(appContext), "$fileId.tmp")
                     val connection = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
@@ -254,8 +275,10 @@ object ReelCacheManager {
             }
 
             if (preferredTarget.exists()) preferredTarget.delete()
-            candidateFile.renameTo(preferredTarget)
-            enforceStorageLimit(context)
+            if (candidateFile.renameTo(preferredTarget)) {
+                enforceStorageLimit(context)
+                onUniqueReelSaved()
+            }
             Unit
         }
     }
