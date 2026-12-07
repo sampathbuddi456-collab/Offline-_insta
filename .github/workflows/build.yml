@@ -39,8 +39,8 @@ jobs:
               -dname "CN=InstagramOffline, OU=Personal, O=Local, L=City, S=State, C=IN"
           fi
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null 2>&1 || true
 
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
