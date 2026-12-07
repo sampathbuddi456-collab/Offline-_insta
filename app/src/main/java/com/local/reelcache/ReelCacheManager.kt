@@ -186,6 +186,7 @@ object ReelCacheManager {
                 }
                 pendingAudios[fileId] = PendingTrack(fileId, tempFile, info.durationMs)
             }
+            Unit
         }
     }
 
@@ -204,7 +205,6 @@ object ReelCacheManager {
                 if (existing.lastModified() < recentCutoff) continue
                 val existingInfo = inspectMedia(existing) ?: continue
                 if (durationMs > 0L && abs(existingInfo.durationMs - durationMs) <= 350L) {
-                    // Same Reel at a different quality: keep only the larger (higher quality) file
                     if (candidateFile.length() > existing.length()) {
                         existing.delete()
                         if (preferredTarget.exists()) preferredTarget.delete()
@@ -220,6 +220,7 @@ object ReelCacheManager {
             if (preferredTarget.exists()) preferredTarget.delete()
             candidateFile.renameTo(preferredTarget)
             enforceStorageLimit(context)
+            Unit
         }
     }
 
