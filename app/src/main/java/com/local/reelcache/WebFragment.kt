@@ -20,48 +20,74 @@ class WebFragment : Fragment() {
 
     private var webView: WebView? = null
     private lateinit var progressBar: ProgressBar
-
-    private val mobileUserAgent =
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+    private var activeUserAgent: String = ""
 
     private val hookScript = """
         (function() {
-            try {
-                window.MediaSource = undefined;
-                window.ManagedMediaSource = undefined;
-            } catch (e) {}
-
             if (window.__reelHookInstalled) return;
             window.__reelHookInstalled = true;
 
-            function reportVideo(v) {
-                if (!v) return;
-                var src = v.currentSrc || v.src;
-                if (src && src.indexOf('http') === 0) {
-                    window.ReelBridge.onVideoUrl(src);
+            function extractMp4Urls(text) {
+                if (!text || text.indexOf('.mp4') === -1) return;
+                var regex = /https?:\\\/\\\/[^"'\s]+\.mp4[^"'\s]*/g;
+                var matches = text.match(regex);
+                if (!matches) {
+                    regex = /https?:\/\/[^"'\s]+\.mp4[^"'\s]*/g;
+                    matches = text.match(regex);
+                }
+                if (matches) {
+                    var seen = {};
+                    for (var i = 0; i < matches.length; i++) {
+                        var clean = matches[i]
+                            .replace(/\\\//g, '/')
+                            .replace(/\\u0026/g, '&');
+                        if (clean.indexOf('bytestart=') === -1 && !seen[clean]) {
+                            seen[clean] = true;
+                            window.ReelBridge.onVideoUrl(clean);
+                        }
+                    }
                 }
             }
 
+            var origFetch = window.fetch;
+            if (origFetch) {
+                window.fetch = function() {
+                    return origFetch.apply(this, arguments).then(function(response) {
+                        try {
+                            var clone = response.clone();
+                            clone.text().then(extractMp4Urls).catch(function() {});
+                        } catch (e) {}
+                        return response;
+                    });
+                };
+            }
+
+            var origOpen = XMLHttpRequest.prototype.open;
+            var origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(method, url) {
+                this.__reqUrl = url;
+                return origOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function() {
+                this.addEventListener('load', function() {
+                    try {
+                        if (this.responseType === '' || this.responseType === 'text') {
+                            extractMp4Urls(this.responseText);
+                        }
+                    } catch (e) {}
+                });
+                return origSend.apply(this, arguments);
+            };
+
             document.addEventListener('play', function(e) {
-                if (e.target && e.target.tagName === 'VIDEO') {
-                    reportVideo(e.target);
-                }
-            }, true);
-
-            document.addEventListener('loadeddata', function(e) {
-                if (e.target && e.target.tagName === 'VIDEO') {
-                    reportVideo(e.target);
-                }
-            }, true);
-
-            setInterval(function() {
-                var videos = document.querySelectorAll('video');
-                for (var i = 0; i < videos.length; i++) {
-                    if (!videos[i].paused) {
-                        reportVideo(videos[i]);
+                var v = e.target;
+                if (v && v.tagName === 'VIDEO') {
+                    var src = v.currentSrc || v.src;
+                    if (src && src.indexOf('http') === 0) {
+                        window.ReelBridge.onVideoUrl(src);
                     }
                 }
-            }, 2000);
+            }, true);
         })();
     """.trimIndent()
 
@@ -75,6 +101,8 @@ class WebFragment : Fragment() {
         progressBar = view.findViewById(R.id.web_progress)
         webView = view.findViewById(R.id.instagram_webview)
 
+        webView?.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         webView?.let { cookieManager.setAcceptThirdPartyCookies(it, true) }
@@ -87,7 +115,8 @@ class WebFragment : Fragment() {
             useWideViewPort = true
             loadWithOverviewMode = true
             cacheMode = WebSettings.LOAD_DEFAULT
-            userAgentString = mobileUserAgent
+            userAgentString = userAgentString.replace("; wv", "")
+            activeUserAgent = userAgentString
         }
 
         webView?.addJavascriptInterface(ReelJsBridge(), "ReelBridge")
@@ -121,7 +150,7 @@ class WebFragment : Fragment() {
         }
 
         if (savedInstanceState == null) {
-            webView?.loadUrl("https://www.instagram.com/reels/")
+            webView?.loadUrl("https://www.instagram.com/")
         }
 
         return view
@@ -143,7 +172,7 @@ class WebFragment : Fragment() {
         @JavascriptInterface
         fun onVideoUrl(url: String) {
             val ctx = context ?: return
-            ReelCacheManager.enqueueDownload(ctx, url, mobileUserAgent)
+            ReelCacheManager.enqueueDownload(ctx, url, activeUserAgent)
         }
     }
 }
