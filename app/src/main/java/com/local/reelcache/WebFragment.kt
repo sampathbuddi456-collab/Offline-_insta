@@ -20,72 +20,49 @@ class WebFragment : Fragment() {
 
     private var webView: WebView? = null
     private lateinit var progressBar: ProgressBar
-    private var activeUserAgent: String = ""
+    private var defaultUserAgent: String = ""
 
-    private val hookScript = """
+    private val passiveObserverScript = """
         (function() {
-            if (window.__reelHookInstalled) return;
-            window.__reelHookInstalled = true;
+            if (window.__reelObserverInstalled) return;
+            window.__reelObserverInstalled = true;
 
-            function extractMp4Urls(text) {
-                if (!text || text.indexOf('.mp4') === -1) return;
-                var regex = /https?:\\\/\\\/[^"'\s]+\.mp4[^"'\s]*/g;
-                var matches = text.match(regex);
-                if (!matches) {
-                    regex = /https?:\/\/[^"'\s]+\.mp4[^"'\s]*/g;
-                    matches = text.match(regex);
-                }
-                if (matches) {
-                    var seen = {};
-                    for (var i = 0; i < matches.length; i++) {
-                        var clean = matches[i]
-                            .replace(/\\\//g, '/')
-                            .replace(/\\u0026/g, '&');
-                        if (clean.indexOf('bytestart=') === -1 && !seen[clean]) {
-                            seen[clean] = true;
-                            window.ReelBridge.onVideoUrl(clean);
-                        }
-                    }
-                }
+            var reported = {};
+            function sendIfVideo(url) {
+                if (!url || typeof url !== 'string') return;
+                if (url.indexOf('http') !== 0) return;
+                if (url.indexOf('.mp4') === -1 && url.indexOf('cdninstagram') === -1 && url.indexOf('fbcdn') === -1) return;
+                var baseKey = url.split('?')[0];
+                if (reported[baseKey]) return;
+                reported[baseKey] = true;
+                try {
+                    window.ReelBridge.onVideoUrl(url);
+                } catch (e) {}
             }
 
-            var origFetch = window.fetch;
-            if (origFetch) {
-                window.fetch = function() {
-                    return origFetch.apply(this, arguments).then(function(response) {
-                        try {
-                            var clone = response.clone();
-                            clone.text().then(extractMp4Urls).catch(function() {});
-                        } catch (e) {}
-                        return response;
+            try {
+                var existing = performance.getEntriesByType('resource');
+                for (var i = 0; i < existing.length; i++) {
+                    sendIfVideo(existing[i].name);
+                }
+            } catch (e) {}
+
+            if (typeof PerformanceObserver !== 'undefined') {
+                try {
+                    var observer = new PerformanceObserver(function(list) {
+                        var entries = list.getEntries();
+                        for (var i = 0; i < entries.length; i++) {
+                            sendIfVideo(entries[i].name);
+                        }
                     });
-                };
+                    observer.observe({ entryTypes: ['resource'] });
+                } catch (e) {}
             }
-
-            var origOpen = XMLHttpRequest.prototype.open;
-            var origSend = XMLHttpRequest.prototype.send;
-            XMLHttpRequest.prototype.open = function(method, url) {
-                this.__reqUrl = url;
-                return origOpen.apply(this, arguments);
-            };
-            XMLHttpRequest.prototype.send = function() {
-                this.addEventListener('load', function() {
-                    try {
-                        if (this.responseType === '' || this.responseType === 'text') {
-                            extractMp4Urls(this.responseText);
-                        }
-                    } catch (e) {}
-                });
-                return origSend.apply(this, arguments);
-            };
 
             document.addEventListener('play', function(e) {
                 var v = e.target;
                 if (v && v.tagName === 'VIDEO') {
-                    var src = v.currentSrc || v.src;
-                    if (src && src.indexOf('http') === 0) {
-                        window.ReelBridge.onVideoUrl(src);
-                    }
+                    sendIfVideo(v.currentSrc || v.src);
                 }
             }, true);
         })();
@@ -115,8 +92,7 @@ class WebFragment : Fragment() {
             useWideViewPort = true
             loadWithOverviewMode = true
             cacheMode = WebSettings.LOAD_DEFAULT
-            userAgentString = userAgentString.replace("; wv", "")
-            activeUserAgent = userAgentString
+            defaultUserAgent = userAgentString
         }
 
         webView?.addJavascriptInterface(ReelJsBridge(), "ReelBridge")
@@ -131,12 +107,12 @@ class WebFragment : Fragment() {
         webView?.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                view?.evaluateJavascript(hookScript, null)
+                view?.evaluateJavascript(passiveObserverScript, null)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                view?.evaluateJavascript(hookScript, null)
+                view?.evaluateJavascript(passiveObserverScript, null)
                 CookieManager.getInstance().flush()
             }
 
@@ -172,7 +148,7 @@ class WebFragment : Fragment() {
         @JavascriptInterface
         fun onVideoUrl(url: String) {
             val ctx = context ?: return
-            ReelCacheManager.enqueueDownload(ctx, url, activeUserAgent)
+            ReelCacheManager.enqueueDownload(ctx, url, defaultUserAgent)
         }
     }
 }
