@@ -86,16 +86,17 @@ object ReelCacheManager {
         val appContext = context.applicationContext
         scope.launch {
             try {
-                delay(500)
+                delay(300)
                 if (isDataSaverEnabled(appContext)) return@launch
 
                 downloadSemaphore.withPermit {
                     val tempFile = File(getTempFolder(appContext), "$fileId.tmp")
                     val connection = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
-                        connectTimeout = 15000
-                        readTimeout = 20000
+                        connectTimeout = 20000
+                        readTimeout = 60000
                         setRequestProperty("User-Agent", userAgent)
+                        setRequestProperty("Accept-Encoding", "identity")
                         val cookies = CookieManager.getInstance().getCookie(cleanUrl)
                         if (!cookies.isNullOrEmpty()) {
                             setRequestProperty("Cookie", cookies)
@@ -104,12 +105,14 @@ object ReelCacheManager {
 
                     connection.connect()
                     if (connection.responseCode in 200..299) {
+                        val expectedLength = connection.contentLengthLong
                         connection.inputStream.use { input ->
                             FileOutputStream(tempFile).use { output ->
-                                input.copyTo(output, bufferSize = 16 * 1024)
+                                input.copyTo(output, bufferSize = 32 * 1024)
                             }
                         }
-                        if (tempFile.length() > 60_000L) {
+                        val completeDownload = expectedLength <= 0L || tempFile.length() >= expectedLength
+                        if (completeDownload && tempFile.length() > 60_000L) {
                             processDownloadedTrack(appContext, fileId, tempFile)
                         } else {
                             tempFile.delete()
@@ -134,7 +137,7 @@ object ReelCacheManager {
 
         val finalTarget = File(getCacheFolder(context), "$fileId.mp4")
 
-        // Progressive MP4 (already contains both video and audio)
+        // Progressive MP4 (already contains full video and audio)
         if (info.hasVideo && info.hasAudio) {
             if (tempFile.length() > MIN_VIDEO_BYTES) {
                 saveOrUpgradeUniqueReel(context, tempFile, finalTarget, info.durationMs)
@@ -165,7 +168,7 @@ object ReelCacheManager {
                 }
                 pendingVideos[fileId] = PendingTrack(fileId, tempFile, info.durationMs)
                 scope.launch {
-                    delay(3000)
+                    delay(5000)
                     val stillWaiting = pendingVideos.remove(fileId)
                     if (stillWaiting != null && stillWaiting.file.exists()) {
                         saveOrUpgradeUniqueReel(context, stillWaiting.file, finalTarget, info.durationMs)
@@ -258,7 +261,7 @@ object ReelCacheManager {
     }
 
     private fun cleanupStalePending() {
-        val cutoff = System.currentTimeMillis() - 15_000L
+        val cutoff = System.currentTimeMillis() - 20_000L
         pendingVideos.values.filter { it.timestamp < cutoff }.forEach {
             pendingVideos.remove(it.id)
             it.file.delete()
