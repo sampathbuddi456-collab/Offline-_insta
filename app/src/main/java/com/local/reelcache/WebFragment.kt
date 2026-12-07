@@ -32,6 +32,7 @@ class WebFragment : Fragment() {
             var activeVideo = null;
             var activeStartTime = 0;
             var currentUnlocked = false;
+            var lastPath = window.location.pathname;
 
             function isMediaUrl(url) {
                 if (!url || typeof url !== 'string') return false;
@@ -57,7 +58,7 @@ class WebFragment : Fragment() {
                 if (sentBaseKeys[baseKey]) return;
 
                 var now = Date.now();
-                if (currentUnlocked) {
+                if (currentUnlocked && activeVideo && !activeVideo.paused && isVideoActuallyVisible(activeVideo)) {
                     sendUrl(url);
                     return;
                 }
@@ -70,7 +71,7 @@ class WebFragment : Fragment() {
                     }
                 }
                 candidateUrls.push({ baseKey: baseKey, url: url, time: now });
-                if (candidateUrls.length > 120) {
+                if (candidateUrls.length > 50) {
                     candidateUrls.shift();
                 }
             }
@@ -102,14 +103,49 @@ class WebFragment : Fragment() {
                 } catch (e) {}
             }
 
-            function findVisiblePlayingVideo() {
+            function isVideoActuallyVisible(v) {
+                if (!v || v.paused || v.readyState < 2) return false;
+                var rect = v.getBoundingClientRect();
+                if (rect.width < 120 || rect.height < 180) return false;
+
+                var vw = window.innerWidth || document.documentElement.clientWidth;
+                var vh = window.innerHeight || document.documentElement.clientHeight;
+                var visibleTop = Math.max(0, rect.top);
+                var visibleBottom = Math.min(vh, rect.bottom);
+                if (visibleBottom - visibleTop < 180) return false;
+
+                var style = window.getComputedStyle(v);
+                if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+                    return false;
+                }
+
+                // Ensure this video is in the active foreground layer, not a hidden Home feed behind Reels
+                var cx = Math.min(vw - 2, Math.max(2, rect.left + rect.width / 2));
+                var cy = Math.min(vh - 2, Math.max(2, visibleTop + (visibleBottom - visibleTop) / 2));
+                var topEl = document.elementFromPoint(cx, cy);
+                if (!topEl) return false;
+                if (topEl === v || v.contains(topEl)) return true;
+
+                // Instagram places transparent gesture/caption overlays directly over the active video container
+                var parent = v.parentElement;
+                for (var depth = 0; depth < 6 && parent; depth++) {
+                    if (parent.contains(topEl)) {
+                        var innerVideos = parent.querySelectorAll('video');
+                        if (innerVideos.length === 1) return true;
+                    }
+                    parent = parent.parentElement;
+                }
+                return false;
+            }
+
+            function findForegroundPlayingVideo() {
                 var videos = document.querySelectorAll('video');
                 var vh = window.innerHeight || document.documentElement.clientHeight;
                 var best = null;
                 var bestScore = 0;
                 for (var i = 0; i < videos.length; i++) {
                     var v = videos[i];
-                    if (v.paused || v.readyState < 2) continue;
+                    if (!isVideoActuallyVisible(v)) continue;
                     var rect = v.getBoundingClientRect();
                     var visibleTop = Math.max(0, rect.top);
                     var visibleBottom = Math.min(vh, rect.bottom);
@@ -123,8 +159,15 @@ class WebFragment : Fragment() {
             }
 
             setInterval(function() {
+                if (window.location.pathname !== lastPath) {
+                    lastPath = window.location.pathname;
+                    candidateUrls = [];
+                    activeVideo = null;
+                    currentUnlocked = false;
+                }
+
                 drainResourceEntries();
-                var visibleVideo = findVisiblePlayingVideo();
+                var visibleVideo = findForegroundPlayingVideo();
                 if (!visibleVideo) return;
 
                 if (visibleVideo !== activeVideo) {
@@ -141,7 +184,7 @@ class WebFragment : Fragment() {
                         sendUrl(directSrc);
                     }
 
-                    var cutoff = activeStartTime - 90000;
+                    var cutoff = activeStartTime - 12000;
                     var remaining = [];
                     for (var i = 0; i < candidateUrls.length; i++) {
                         var item = candidateUrls[i];
