@@ -3,11 +3,14 @@ package com.local.reelcache
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.fragment.app.Fragment
@@ -27,11 +30,23 @@ class CacheFragment : Fragment() {
     private lateinit var viewPager: ViewPager2
     private lateinit var statsText: TextView
     private lateinit var emptyText: TextView
-    private lateinit var dataSaverButton: Button
+    private lateinit var preloadTenButton: Button
 
     private var player: ExoPlayer? = null
     private var reelFiles: List<File> = emptyList()
     private var currentPosition = -1
+
+    private var isMuted = false
+    private var currentSpeed = 1.0f
+    private var isUserScrubbing = false
+
+    private val progressHandler = Handler(Looper.getMainLooper())
+    private val progressRunnable = object : Runnable {
+        override fun run() {
+            updateActiveReelProgress()
+            progressHandler.postDelayed(this, 200L)
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -42,21 +57,42 @@ class CacheFragment : Fragment() {
         viewPager = view.findViewById(R.id.reels_viewpager)
         statsText = view.findViewById(R.id.cache_stats_text)
         emptyText = view.findViewById(R.id.empty_cache_text)
-        dataSaverButton = view.findViewById(R.id.btn_data_saver)
+        preloadTenButton = view.findViewById(R.id.btn_preload_ten)
 
-        updateDataSaverButton()
+        updatePreloadButton(ReelCacheManager.getBatchRemaining())
 
-        dataSaverButton.setOnClickListener {
-            val ctx = context ?: return@setOnClickListener
-            val newState = !ReelCacheManager.isDataSaverEnabled(ctx)
-            ReelCacheManager.setDataSaverEnabled(ctx, newState)
-            updateDataSaverButton()
-            val message = if (newState) {
-                "Data Saver ON: Background Reel caching paused"
-            } else {
-                "Data Saver OFF: Background Reel caching active"
+        ReelCacheManager.onBatchProgressListener = { remaining, newReelSaved ->
+            if (isAdded) {
+                updatePreloadButton(remaining)
+                if (newReelSaved) {
+                    val ctx = context
+                    if (ctx != null) {
+                        val updatedCount = ReelCacheManager.getCachedReels(ctx).size
+                        val sizeMb = String.format(Locale.US, "%.1f", ReelCacheManager.getTotalSizeMB(ctx))
+                        statsText.text = "$updatedCount Reels • $sizeMb MB"
+                        if (reelFiles.isEmpty()) {
+                            reloadAndPlay(showShuffleToast = false)
+                        }
+                    }
+                    if (remaining == 0) {
+                        Toast.makeText(context, "10+ Reels cached! Tap Refresh to view all.", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
-            Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
+        }
+
+        preloadTenButton.setOnClickListener {
+            val ctx = context ?: return@setOnClickListener
+            val webFragment = parentFragmentManager.fragments.filterIsInstance<WebFragment>().firstOrNull()
+            if (ReelCacheManager.getBatchRemaining() > 0) {
+                ReelCacheManager.stopBatchPreload()
+                webFragment?.stopAutoPreload()
+                Toast.makeText(ctx, "Stopped 10+ preloading", Toast.LENGTH_SHORT).show()
+            } else {
+                ReelCacheManager.startBatchPreload(10)
+                webFragment?.startAutoPreload10()
+                Toast.makeText(ctx, "Loading 10 Reels ahead into cache...", Toast.LENGTH_SHORT).show()
+            }
         }
 
         view.findViewById<Button>(R.id.btn_shuffle_cache).setOnClickListener {
@@ -88,6 +124,17 @@ class CacheFragment : Fragment() {
         return view
     }
 
+    private fun updatePreloadButton(remaining: Int) {
+        if (!::preloadTenButton.isInitialized) return
+        if (remaining > 0) {
+            preloadTenButton.text = "10+ ($remaining)"
+            preloadTenButton.setTextColor(Color.parseColor("#FFD166"))
+        } else {
+            preloadTenButton.text = "10+"
+            preloadTenButton.setTextColor(Color.parseColor("#52B788"))
+        }
+    }
+
     private fun setKeepScreenOn(keepOn: Boolean) {
         if (::viewPager.isInitialized) {
             viewPager.keepScreenOn = keepOn
@@ -100,21 +147,9 @@ class CacheFragment : Fragment() {
         }
     }
 
-    private fun updateDataSaverButton() {
-        val ctx = context ?: return
-        val enabled = ReelCacheManager.isDataSaverEnabled(ctx)
-        if (enabled) {
-            dataSaverButton.text = "Saver: ON"
-            dataSaverButton.setTextColor(Color.parseColor("#52B788"))
-        } else {
-            dataSaverButton.text = "Saver: OFF"
-            dataSaverButton.setTextColor(Color.parseColor("#AAAAAA"))
-        }
-    }
-
     fun reloadAndPlay(showShuffleToast: Boolean = false) {
         val ctx = context ?: return
-        updateDataSaverButton()
+        updatePreloadButton(ReelCacheManager.getBatchRemaining())
         val fetched = ReelCacheManager.getCachedReels(ctx)
         reelFiles = if (fetched.size > 1) fetched.shuffled() else fetched
 
@@ -172,17 +207,69 @@ class CacheFragment : Fragment() {
                 player?.setMediaItem(MediaItem.fromUri(Uri.fromFile(reelFiles[position])))
                 player?.prepare()
             }
+            player?.volume = if (isMuted) 0f else 1f
+            player?.setPlaybackSpeed(currentSpeed)
             player?.playWhenReady = true
             setKeepScreenOn(true)
+            startProgressUpdater()
+        }
+    }
+
+    private fun startProgressUpdater() {
+        progressHandler.removeCallbacks(progressRunnable)
+        progressHandler.post(progressRunnable)
+    }
+
+    private fun stopProgressUpdater() {
+        progressHandler.removeCallbacks(progressRunnable)
+    }
+
+    private fun updateActiveReelProgress() {
+        val p = player ?: return
+        if (currentPosition < 0 || isUserScrubbing) return
+        val recyclerView = viewPager.getChildAt(0) as? RecyclerView ?: return
+        val holder = recyclerView.findViewHolderForAdapterPosition(currentPosition) as? ReelViewHolder ?: return
+
+        val durationMs = p.duration.takeIf { it > 0L } ?: 0L
+        val posMs = p.currentPosition.coerceAtLeast(0L)
+
+        if (durationMs > 0L) {
+            val permille = ((posMs * 1000L) / durationMs).toInt().coerceIn(0, 1000)
+            holder.seekBar.progress = permille
+        } else {
+            holder.seekBar.progress = 0
+        }
+        holder.timeText.text = "${formatDuration(posMs)} / ${formatDuration(durationMs)}"
+    }
+
+    private fun formatDuration(ms: Long): String {
+        val totalSeconds = (ms / 1000L).coerceAtLeast(0L)
+        val minutes = totalSeconds / 60L
+        val seconds = totalSeconds % 60L
+        return String.format(Locale.US, "%d:%02d", minutes, seconds)
+    }
+
+    private fun showTransientBadge(holder: ReelViewHolder, label: String, keepVisible: Boolean = false) {
+        holder.pausedBadge.text = label
+        holder.pausedBadge.visibility = View.VISIBLE
+        if (!keepVisible) {
+            holder.pausedBadge.removeCallbacks(null)
+            holder.pausedBadge.postDelayed({
+                if (player?.isPlaying == true) {
+                    holder.pausedBadge.visibility = View.GONE
+                }
+            }, 650L)
         }
     }
 
     fun pausePlayback() {
         player?.playWhenReady = false
         setKeepScreenOn(false)
+        stopProgressUpdater()
     }
 
     private fun releasePlayer() {
+        stopProgressUpdater()
         setKeepScreenOn(false)
         player?.release()
         player = null
@@ -195,6 +282,7 @@ class CacheFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        ReelCacheManager.onBatchProgressListener = null
         releasePlayer()
         super.onDestroyView()
     }
@@ -212,13 +300,61 @@ class CacheFragment : Fragment() {
             val file = files[position]
             val kb = file.length() / 1024
             holder.infoText.text = "#${position + 1} • ${kb} KB • ${dateFormat.format(Date(file.lastModified()))}"
+            holder.timeText.text = "0:00 / 0:00"
+            holder.seekBar.progress = 0
             holder.pausedBadge.visibility = View.GONE
+
+            holder.muteButton.text = if (isMuted) "🔇" else "🔊"
+            holder.speedButton.text = formatSpeedLabel(currentSpeed)
+
+            holder.muteButton.setOnClickListener {
+                isMuted = !isMuted
+                player?.volume = if (isMuted) 0f else 1f
+                holder.muteButton.text = if (isMuted) "🔇" else "🔊"
+                showTransientBadge(holder, if (isMuted) "MUTED" else "UNMUTED")
+            }
+
+            holder.speedButton.setOnClickListener {
+                currentSpeed = when (currentSpeed) {
+                    1.0f -> 1.5f
+                    1.5f -> 2.0f
+                    else -> 1.0f
+                }
+                player?.setPlaybackSpeed(currentSpeed)
+                val label = formatSpeedLabel(currentSpeed)
+                holder.speedButton.text = label
+                showTransientBadge(holder, "SPEED $label")
+            }
+
+            holder.seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        val dur = player?.duration?.takeIf { it > 0L } ?: 0L
+                        val previewMs = (dur * progress) / 1000L
+                        holder.timeText.text = "${formatDuration(previewMs)} / ${formatDuration(dur)}"
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                    isUserScrubbing = true
+                }
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    val p = player
+                    val sb = seekBar
+                    if (p != null && sb != null && p.duration > 0L) {
+                        val targetMs = (p.duration * sb.progress) / 1000L
+                        p.seekTo(targetMs)
+                    }
+                    isUserScrubbing = false
+                }
+            })
 
             holder.itemView.setOnClickListener {
                 val p = player ?: return@setOnClickListener
                 if (p.isPlaying) {
                     p.pause()
-                    holder.pausedBadge.visibility = View.VISIBLE
+                    showTransientBadge(holder, "PAUSED", keepVisible = true)
                     setKeepScreenOn(false)
                 } else {
                     p.play()
@@ -228,12 +364,24 @@ class CacheFragment : Fragment() {
             }
         }
 
+        private fun formatSpeedLabel(speed: Float): String {
+            return when (speed) {
+                1.5f -> "1.5x"
+                2.0f -> "2x"
+                else -> "1x"
+            }
+        }
+
         override fun getItemCount(): Int = files.size
     }
 
     class ReelViewHolder(view: View) : RecyclerView.ViewHolder(view) {
         val playerView: PlayerView = view.findViewById(R.id.player_view)
         val infoText: TextView = view.findViewById(R.id.reel_info_text)
+        val timeText: TextView = view.findViewById(R.id.reel_time_text)
+        val seekBar: SeekBar = view.findViewById(R.id.reel_seekbar)
+        val muteButton: TextView = view.findViewById(R.id.btn_reel_mute)
+        val speedButton: TextView = view.findViewById(R.id.btn_reel_speed)
         val pausedBadge: TextView = view.findViewById(R.id.paused_badge)
     }
 }
