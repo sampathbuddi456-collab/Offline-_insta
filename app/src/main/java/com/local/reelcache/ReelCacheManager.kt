@@ -32,6 +32,7 @@ object ReelCacheManager {
     private const val MAX_CACHE_BYTES = 1024L * 1024L * 1024L // 1 GB limit
     private const val MIN_VIDEO_BYTES = 200_000L
     private const val MIN_AUDIO_BYTES = 8_000L
+    private const val MAX_IN_FLIGHT_TRACKS = 4 // Max 2 Reels (video + audio) queued at once
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Boolean>()
@@ -76,6 +77,7 @@ object ReelCacheManager {
         if (isDataSaverEnabled(context)) return
         if (!rawUrl.startsWith("http")) return
         if (!rawUrl.contains(".mp4") && !rawUrl.contains("cdninstagram") && !rawUrl.contains("fbcdn")) return
+        if (inFlight.size >= MAX_IN_FLIGHT_TRACKS) return
 
         val cleanUrl = stripByteRange(rawUrl)
         val fileId = hashUrlPath(cleanUrl)
@@ -138,7 +140,6 @@ object ReelCacheManager {
 
         val finalTarget = File(getCacheFolder(context), "$fileId.mp4")
 
-        // Progressive MP4 (already contains both video and audio)
         if (info.hasVideo && info.hasAudio) {
             if (tempFile.length() > MIN_VIDEO_BYTES) {
                 saveOrUpgradeUniqueReel(context, tempFile, finalTarget, info.durationMs, hasAudio = true)
@@ -148,7 +149,6 @@ object ReelCacheManager {
             return
         }
 
-        // DASH separate video-only or audio-only stream
         synchronized(muxLock) {
             cleanupStalePending()
             if (info.hasVideo) {
@@ -188,7 +188,6 @@ object ReelCacheManager {
                         return
                     }
                 }
-                // Check if a silent video with matching duration was already saved earlier, and attach audio to it
                 if (attachAudioToSavedSilentReel(context, tempFile, info.durationMs)) {
                     tempFile.delete()
                     return
