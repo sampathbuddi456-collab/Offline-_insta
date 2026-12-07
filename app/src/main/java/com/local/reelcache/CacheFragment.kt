@@ -1,12 +1,15 @@
 package com.local.reelcache
 
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.TextView
+import android.widget.Toast
 import androidx.fragment.app.Fragment
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -24,6 +27,7 @@ class CacheFragment : Fragment() {
     private lateinit var viewPager: ViewPager2
     private lateinit var statsText: TextView
     private lateinit var emptyText: TextView
+    private lateinit var dataSaverButton: Button
 
     private var player: ExoPlayer? = null
     private var reelFiles: List<File> = emptyList()
@@ -38,16 +42,40 @@ class CacheFragment : Fragment() {
         viewPager = view.findViewById(R.id.reels_viewpager)
         statsText = view.findViewById(R.id.cache_stats_text)
         emptyText = view.findViewById(R.id.empty_cache_text)
+        dataSaverButton = view.findViewById(R.id.btn_data_saver)
+
+        updateDataSaverButton()
+
+        dataSaverButton.setOnClickListener {
+            val ctx = context ?: return@setOnClickListener
+            val newState = !ReelCacheManager.isDataSaverEnabled(ctx)
+            ReelCacheManager.setDataSaverEnabled(ctx, newState)
+            updateDataSaverButton()
+            val message = if (newState) {
+                "Data Saver ON: Background Reel caching paused"
+            } else {
+                "Data Saver OFF: Background Reel caching active"
+            }
+            Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
+        }
+
+        view.findViewById<Button>(R.id.btn_shuffle_cache).setOnClickListener {
+            val ctx = context ?: return@setOnClickListener
+            reloadAndPlay(showShuffleToast = true)
+            if (reelFiles.isEmpty()) {
+                Toast.makeText(ctx, "No cached Reels to shuffle", Toast.LENGTH_SHORT).show()
+            }
+        }
 
         view.findViewById<Button>(R.id.btn_refresh_cache).setOnClickListener {
-            reloadAndPlay()
+            reloadAndPlay(showShuffleToast = false)
         }
 
         view.findViewById<Button>(R.id.btn_clear_cache).setOnClickListener {
             val ctx = context ?: return@setOnClickListener
             pausePlayback()
             ReelCacheManager.clearAll(ctx)
-            reloadAndPlay()
+            reloadAndPlay(showShuffleToast = false)
         }
 
         viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
@@ -60,9 +88,36 @@ class CacheFragment : Fragment() {
         return view
     }
 
-    fun reloadAndPlay() {
+    private fun setKeepScreenOn(keepOn: Boolean) {
+        if (::viewPager.isInitialized) {
+            viewPager.keepScreenOn = keepOn
+        }
+        val window = activity?.window ?: return
+        if (keepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun updateDataSaverButton() {
         val ctx = context ?: return
-        reelFiles = ReelCacheManager.getCachedReels(ctx)
+        val enabled = ReelCacheManager.isDataSaverEnabled(ctx)
+        if (enabled) {
+            dataSaverButton.text = "Saver: ON"
+            dataSaverButton.setTextColor(Color.parseColor("#52B788"))
+        } else {
+            dataSaverButton.text = "Saver: OFF"
+            dataSaverButton.setTextColor(Color.parseColor("#AAAAAA"))
+        }
+    }
+
+    fun reloadAndPlay(showShuffleToast: Boolean = false) {
+        val ctx = context ?: return
+        updateDataSaverButton()
+        val fetched = ReelCacheManager.getCachedReels(ctx)
+        reelFiles = if (fetched.size > 1) fetched.shuffled() else fetched
+
         val sizeMb = String.format(Locale.US, "%.1f", ReelCacheManager.getTotalSizeMB(ctx))
         statsText.text = "${reelFiles.size} Reels • $sizeMb MB"
 
@@ -81,6 +136,10 @@ class CacheFragment : Fragment() {
                 playAtPosition(0)
             }
         }
+
+        if (showShuffleToast) {
+            Toast.makeText(ctx, "Shuffled ${reelFiles.size} Reels", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun playAtPosition(position: Int) {
@@ -90,6 +149,11 @@ class CacheFragment : Fragment() {
         if (player == null) {
             player = ExoPlayer.Builder(ctx).build().apply {
                 repeatMode = Player.REPEAT_MODE_ONE
+                addListener(object : Player.Listener {
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        setKeepScreenOn(isPlaying)
+                    }
+                })
             }
         }
 
@@ -109,14 +173,17 @@ class CacheFragment : Fragment() {
                 player?.prepare()
             }
             player?.playWhenReady = true
+            setKeepScreenOn(true)
         }
     }
 
     fun pausePlayback() {
         player?.playWhenReady = false
+        setKeepScreenOn(false)
     }
 
     private fun releasePlayer() {
+        setKeepScreenOn(false)
         player?.release()
         player = null
         currentPosition = -1
@@ -152,9 +219,11 @@ class CacheFragment : Fragment() {
                 if (p.isPlaying) {
                     p.pause()
                     holder.pausedBadge.visibility = View.VISIBLE
+                    setKeepScreenOn(false)
                 } else {
                     p.play()
                     holder.pausedBadge.visibility = View.GONE
+                    setKeepScreenOn(true)
                 }
             }
         }
