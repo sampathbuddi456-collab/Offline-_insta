@@ -117,5 +117,44 @@ object ReelCacheManager {
         return bytes / (1024.0 * 1024.0)
     }
 
-    fun clearAll(context: Context)
-    
+    fun clearAll(context: Context) {
+        getCacheFolder(context).listFiles()?.forEach { it.delete() }
+    }
+
+    private fun enforceStorageLimit(context: Context) {
+        val files = getCachedReels(context).toMutableList()
+        var totalSize = files.sumOf { it.length() }
+        while (totalSize > MAX_CACHE_BYTES && files.isNotEmpty()) {
+            val oldest = files.removeAt(files.size - 1)
+            totalSize -= oldest.length()
+            oldest.delete()
+        }
+    }
+
+    private fun stripByteRange(url: String): String {
+        return try {
+            val uri = Uri.parse(url)
+            val builder = uri.buildUpon().clearQuery()
+            for (name in uri.queryParameterNames) {
+                if (name != "bytestart" && name != "byteend") {
+                    for (value in uri.getQueryParameters(name)) {
+                        builder.appendQueryParameter(name, value)
+                    }
+                }
+            }
+            builder.build().toString()
+        } catch (_: Exception) {
+            url
+        }
+    }
+
+    private fun hashUrlPath(url: String): String {
+        val pathPart = try {
+            Uri.parse(url).path ?: url
+        } catch (_: Exception) {
+            url
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(pathPart.toByteArray())
+        return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+}
