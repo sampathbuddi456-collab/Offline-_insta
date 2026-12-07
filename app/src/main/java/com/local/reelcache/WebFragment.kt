@@ -28,37 +28,63 @@ class WebFragment : Fragment() {
             window.__reelObserverInstalled = true;
 
             var sentBaseKeys = {};
-            var bufferedUrls = [];
+            var candidateUrls = [];
             var activeVideo = null;
+            var activeStartTime = 0;
             var currentUnlocked = false;
 
-            function captureUrl(url) {
-                if (!url || typeof url !== 'string') return;
-                if (url.indexOf('http') !== 0) return;
-                if (url.indexOf('.mp4') === -1 && url.indexOf('cdninstagram') === -1 && url.indexOf('fbcdn') === -1) return;
+            function isMediaUrl(url) {
+                if (!url || typeof url !== 'string') return false;
+                if (url.indexOf('http') !== 0) return false;
+                return url.indexOf('.mp4') !== -1 ||
+                       url.indexOf('cdninstagram') !== -1 ||
+                       url.indexOf('fbcdn') !== -1;
+            }
+
+            function sendUrl(url) {
+                if (!isMediaUrl(url)) return;
+                var baseKey = url.split('?')[0];
+                if (sentBaseKeys[baseKey]) return;
+                sentBaseKeys[baseKey] = true;
+                try {
+                    window.ReelBridge.onVideoUrl(url);
+                } catch (e) {}
+            }
+
+            function recordCandidate(url) {
+                if (!isMediaUrl(url)) return;
                 var baseKey = url.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
 
-                if (currentUnlocked) {
-                    sentBaseKeys[baseKey] = true;
-                    try { window.ReelBridge.onVideoUrl(url); } catch (e) {}
-                } else {
-                    bufferedUrls.push({ baseKey: baseKey, url: url });
-                    if (bufferedUrls.length > 16) {
-                        bufferedUrls.shift();
+                var now = Date.now();
+                if (currentUnlocked && (now - activeStartTime) <= 20000) {
+                    sendUrl(url);
+                    return;
+                }
+
+                for (var i = 0; i < candidateUrls.length; i++) {
+                    if (candidateUrls[i].baseKey === baseKey) {
+                        candidateUrls[i].url = url;
+                        candidateUrls[i].time = now;
+                        return;
                     }
+                }
+                candidateUrls.push({ baseKey: baseKey, url: url, time: now });
+                if (candidateUrls.length > 60) {
+                    candidateUrls.shift();
                 }
             }
 
-            function flushBuffered() {
-                currentUnlocked = true;
-                while (bufferedUrls.length > 0) {
-                    var item = bufferedUrls.shift();
-                    if (!sentBaseKeys[item.baseKey]) {
-                        sentBaseKeys[item.baseKey] = true;
-                        try { window.ReelBridge.onVideoUrl(item.url); } catch (e) {}
+            function drainResourceEntries() {
+                try {
+                    var entries = performance.getEntriesByType('resource');
+                    for (var i = 0; i < entries.length; i++) {
+                        recordCandidate(entries[i].name);
                     }
-                }
+                    if (entries.length > 80 && performance.clearResourceTimings) {
+                        performance.clearResourceTimings();
+                    }
+                } catch (e) {}
             }
 
             if (typeof PerformanceObserver !== 'undefined') {
@@ -66,35 +92,68 @@ class WebFragment : Fragment() {
                     var observer = new PerformanceObserver(function(list) {
                         var entries = list.getEntries();
                         for (var i = 0; i < entries.length; i++) {
-                            captureUrl(entries[i].name);
+                            recordCandidate(entries[i].name);
+                        }
+                        if (performance.clearResourceTimings) {
+                            performance.clearResourceTimings();
                         }
                     });
                     observer.observe({ entryTypes: ['resource'] });
                 } catch (e) {}
             }
 
-            document.addEventListener('play', function(e) {
-                var v = e.target;
-                if (v && v.tagName === 'VIDEO') {
-                    if (activeVideo !== v) {
-                        activeVideo = v;
-                        currentUnlocked = false;
-                        // Keep only the 6 most recent buffered URLs for this newly started video
-                        if (bufferedUrls.length > 6) {
-                            bufferedUrls = bufferedUrls.slice(bufferedUrls.length - 6);
-                        }
+            function findVisiblePlayingVideo() {
+                var videos = document.querySelectorAll('video');
+                var vh = window.innerHeight || document.documentElement.clientHeight;
+                var best = null;
+                var bestScore = 0;
+                for (var i = 0; i < videos.length; i++) {
+                    var v = videos[i];
+                    if (v.paused || v.readyState < 2) continue;
+                    var rect = v.getBoundingClientRect();
+                    var visibleTop = Math.max(0, rect.top);
+                    var visibleBottom = Math.min(vh, rect.bottom);
+                    var visibleHeight = Math.max(0, visibleBottom - visibleTop);
+                    if (visibleHeight > bestScore) {
+                        bestScore = visibleHeight;
+                        best = v;
                     }
-                    captureUrl(v.currentSrc || v.src);
                 }
-            }, true);
+                return best;
+            }
 
             setInterval(function() {
-                if (activeVideo && !activeVideo.paused && !currentUnlocked) {
-                    if (activeVideo.currentTime >= 2.0) {
-                        flushBuffered();
-                    }
+                drainResourceEntries();
+                var visibleVideo = findVisiblePlayingVideo();
+                if (!visibleVideo) return;
+
+                if (visibleVideo !== activeVideo) {
+                    activeVideo = visibleVideo;
+                    activeStartTime = Date.now();
+                    currentUnlocked = false;
                 }
-            }, 400);
+
+                if (!currentUnlocked && visibleVideo.currentTime >= 1.5) {
+                    currentUnlocked = true;
+
+                    var directSrc = visibleVideo.currentSrc || visibleVideo.src || '';
+                    if (directSrc.indexOf('http') === 0) {
+                        sendUrl(directSrc);
+                    }
+
+                    var cutoff = activeStartTime - 6000;
+                    var remaining = [];
+                    for (var i = 0; i < candidateUrls.length; i++) {
+                        var item = candidateUrls[i];
+                        if (item.time >= cutoff) {
+                            sendUrl(item.url);
+                        } else {
+                            remaining.push(item);
+                        }
+                    }
+                    candidateUrls = remaining;
+                }
+            }, 350);
         })();
     """.trimIndent()
 
