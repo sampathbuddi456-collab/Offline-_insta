@@ -11,13 +11,35 @@ android {
         applicationId = "com.local.reelcache"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.2"
+    }
+
+    signingConfigs {
+        create("release") {
+            val keystoreFile = file("signing.keystore")
+            if (keystoreFile.exists()) {
+                storeFile = keystoreFile
+                storePassword = "android123"
+                keyAlias = "reelcache"
+                keyPassword = "android123"
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            val keystoreFile = file("signing.keystore")
+            if (keystoreFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             isMinifyEnabled = false
+            val keystoreFile = file("signing.keystore")
+            if (keystoreFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
