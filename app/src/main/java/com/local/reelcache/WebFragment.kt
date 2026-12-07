@@ -57,12 +57,10 @@ class WebFragment : Fragment() {
                 var baseKey = url.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
 
-                var now = Date.now();
-                if (currentUnlocked && activeVideo && !activeVideo.paused && isVideoActuallyVisible(activeVideo)) {
-                    sendUrl(url);
-                    return;
-                }
+                // Stop forwarding background prefetches once the current Reel has already been captured
+                if (currentUnlocked) return;
 
+                var now = Date.now();
                 for (var i = 0; i < candidateUrls.length; i++) {
                     if (candidateUrls[i].baseKey === baseKey) {
                         candidateUrls[i].url = url;
@@ -71,7 +69,7 @@ class WebFragment : Fragment() {
                     }
                 }
                 candidateUrls.push({ baseKey: baseKey, url: url, time: now });
-                if (candidateUrls.length > 50) {
+                if (candidateUrls.length > 20) {
                     candidateUrls.shift();
                 }
             }
@@ -119,14 +117,12 @@ class WebFragment : Fragment() {
                     return false;
                 }
 
-                // Ensure this video is in the active foreground layer, not a hidden Home feed behind Reels
                 var cx = Math.min(vw - 2, Math.max(2, rect.left + rect.width / 2));
                 var cy = Math.min(vh - 2, Math.max(2, visibleTop + (visibleBottom - visibleTop) / 2));
                 var topEl = document.elementFromPoint(cx, cy);
                 if (!topEl) return false;
                 if (topEl === v || v.contains(topEl)) return true;
 
-                // Instagram places transparent gesture/caption overlays directly over the active video container
                 var parent = v.parentElement;
                 for (var depth = 0; depth < 6 && parent; depth++) {
                     if (parent.contains(topEl)) {
@@ -184,17 +180,21 @@ class WebFragment : Fragment() {
                         sendUrl(directSrc);
                     }
 
-                    var cutoff = activeStartTime - 12000;
-                    var remaining = [];
+                    // Only send the 4 most recent streams from the past 4 seconds (current Reel video + audio)
+                    var cutoff = activeStartTime - 4000;
+                    var recent = [];
                     for (var i = 0; i < candidateUrls.length; i++) {
-                        var item = candidateUrls[i];
-                        if (item.time >= cutoff) {
-                            sendUrl(item.url);
-                        } else {
-                            remaining.push(item);
+                        if (candidateUrls[i].time >= cutoff) {
+                            recent.push(candidateUrls[i]);
                         }
                     }
-                    candidateUrls = remaining;
+                    if (recent.length > 4) {
+                        recent = recent.slice(recent.length - 4);
+                    }
+                    for (var j = 0; j < recent.length; j++) {
+                        sendUrl(recent[j].url);
+                    }
+                    candidateUrls = [];
                 }
             }, 350);
         })();
