@@ -57,7 +57,7 @@ class WebFragment : Fragment() {
                 if (sentBaseKeys[baseKey]) return;
 
                 var now = Date.now();
-                if (currentUnlocked && (now - activeStartTime) <= 20000) {
+                if (currentUnlocked) {
                     sendUrl(url);
                     return;
                 }
@@ -70,7 +70,7 @@ class WebFragment : Fragment() {
                     }
                 }
                 candidateUrls.push({ baseKey: baseKey, url: url, time: now });
-                if (candidateUrls.length > 60) {
+                if (candidateUrls.length > 120) {
                     candidateUrls.shift();
                 }
             }
@@ -81,7 +81,7 @@ class WebFragment : Fragment() {
                     for (var i = 0; i < entries.length; i++) {
                         recordCandidate(entries[i].name);
                     }
-                    if (entries.length > 80 && performance.clearResourceTimings) {
+                    if (entries.length > 60 && performance.clearResourceTimings) {
                         performance.clearResourceTimings();
                     }
                 } catch (e) {}
@@ -141,7 +141,7 @@ class WebFragment : Fragment() {
                         sendUrl(directSrc);
                     }
 
-                    var cutoff = activeStartTime - 6000;
+                    var cutoff = activeStartTime - 90000;
                     var remaining = [];
                     for (var i = 0; i < candidateUrls.length; i++) {
                         var item = candidateUrls[i];
