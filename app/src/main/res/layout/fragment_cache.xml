@@ -27,16 +27,17 @@
             android:textStyle="bold" />
 
         <Button
-            android:id="@+id/btn_data_saver"
+            android:id="@+id/btn_preload_ten"
             style="?android:attr/borderlessButtonStyle"
             android:layout_width="wrap_content"
             android:layout_height="36dp"
             android:minWidth="0dp"
-            android:paddingStart="6dp"
-            android:paddingEnd="6dp"
-            android:text="Saver: OFF"
-            android:textColor="#AAAAAA"
-            android:textSize="11sp" />
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:text="10+"
+            android:textColor="#52B788"
+            android:textSize="12sp"
+            android:textStyle="bold" />
 
         <Button
             android:id="@+id/btn_shuffle_cache"
@@ -93,7 +94,7 @@
             android:layout_gravity="center"
             android:gravity="center"
             android:padding="24dp"
-            android:text="No cached Reels yet.\nWatch Reels in the Instagram tab and they will appear here automatically."
+            android:text="No cached Reels yet.\nTap 10+ above or watch Reels in the Instagram tab to cache them automatically."
             android:textColor="#AAAAAA"
             android:textSize="15sp"
             android:visibility="gone" />
