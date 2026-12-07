@@ -86,7 +86,7 @@ object ReelCacheManager {
         val appContext = context.applicationContext
         scope.launch {
             try {
-                delay(800)
+                delay(500)
                 if (isDataSaverEnabled(appContext)) return@launch
 
                 downloadSemaphore.withPermit {
@@ -126,27 +126,8 @@ object ReelCacheManager {
     }
 
     private fun processDownloadedTrack(context: Context, fileId: String, tempFile: File) {
-        val retriever = MediaMetadataRetriever()
-        var hasVideo = false
-        var hasAudio = false
-        var durationMs = 0L
-
-        try {
-            retriever.setDataSource(tempFile.absolutePath)
-            hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
-            hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
-            durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-        } catch (_: Exception) {
-            tempFile.delete()
-            return
-        } finally {
-            try {
-                retriever.release()
-            } catch (_: Exception) {
-            }
-        }
-
-        if (!hasVideo && !hasAudio) {
+        val info = inspectMedia(tempFile)
+        if (info == null || (!info.hasVideo && !info.hasAudio)) {
             tempFile.delete()
             return
         }
@@ -154,11 +135,9 @@ object ReelCacheManager {
         val finalTarget = File(getCacheFolder(context), "$fileId.mp4")
 
         // Progressive MP4 (already contains both video and audio)
-        if (hasVideo && hasAudio) {
+        if (info.hasVideo && info.hasAudio) {
             if (tempFile.length() > MIN_VIDEO_BYTES) {
-                if (finalTarget.exists()) finalTarget.delete()
-                tempFile.renameTo(finalTarget)
-                enforceStorageLimit(context)
+                saveOrUpgradeUniqueReel(context, tempFile, finalTarget, info.durationMs)
             } else {
                 tempFile.delete()
             }
@@ -168,44 +147,102 @@ object ReelCacheManager {
         // DASH separate video-only or audio-only stream
         synchronized(muxLock) {
             cleanupStalePending()
-            if (hasVideo) {
+            if (info.hasVideo) {
                 if (tempFile.length() <= MIN_VIDEO_BYTES) {
                     tempFile.delete()
                     return
                 }
-                val matchingAudio = findMatchingTrack(pendingAudios, durationMs)
+                val matchingAudio = findMatchingTrack(pendingAudios, info.durationMs)
                 if (matchingAudio != null) {
                     pendingAudios.remove(matchingAudio.id)
-                    if (muxTracks(tempFile, matchingAudio.file, finalTarget)) {
+                    val muxedOut = File(getTempFolder(context), "$fileId.muxed.mp4")
+                    if (muxTracks(tempFile, matchingAudio.file, muxedOut)) {
                         tempFile.delete()
                         matchingAudio.file.delete()
-                        enforceStorageLimit(context)
+                        saveOrUpgradeUniqueReel(context, muxedOut, finalTarget, info.durationMs)
                         return
                     }
                 }
-                pendingVideos[fileId] = PendingTrack(fileId, tempFile, durationMs)
+                pendingVideos[fileId] = PendingTrack(fileId, tempFile, info.durationMs)
                 scope.launch {
                     delay(3000)
                     val stillWaiting = pendingVideos.remove(fileId)
                     if (stillWaiting != null && stillWaiting.file.exists()) {
-                        if (finalTarget.exists()) finalTarget.delete()
-                        stillWaiting.file.renameTo(finalTarget)
-                        enforceStorageLimit(context)
+                        saveOrUpgradeUniqueReel(context, stillWaiting.file, finalTarget, info.durationMs)
                     }
                 }
-            } else if (hasAudio) {
-                val matchingVideo = findMatchingTrack(pendingVideos, durationMs)
+            } else if (info.hasAudio) {
+                val matchingVideo = findMatchingTrack(pendingVideos, info.durationMs)
                 if (matchingVideo != null) {
                     pendingVideos.remove(matchingVideo.id)
-                    val videoOutput = File(getCacheFolder(context), "${matchingVideo.id}.mp4")
-                    if (muxTracks(matchingVideo.file, tempFile, videoOutput)) {
+                    val videoTarget = File(getCacheFolder(context), "${matchingVideo.id}.mp4")
+                    val muxedOut = File(getTempFolder(context), "${matchingVideo.id}.muxed.mp4")
+                    if (muxTracks(matchingVideo.file, tempFile, muxedOut)) {
                         matchingVideo.file.delete()
                         tempFile.delete()
-                        enforceStorageLimit(context)
+                        saveOrUpgradeUniqueReel(context, muxedOut, videoTarget, matchingVideo.durationMs)
                         return
                     }
                 }
-                pendingAudios[fileId] = PendingTrack(fileId, tempFile, durationMs)
+                pendingAudios[fileId] = PendingTrack(fileId, tempFile, info.durationMs)
+            }
+        }
+    }
+
+    private fun saveOrUpgradeUniqueReel(
+        context: Context,
+        candidateFile: File,
+        preferredTarget: File,
+        durationMs: Long
+    ) {
+        synchronized(muxLock) {
+            if (!candidateFile.exists()) return
+            val recentCutoff = System.currentTimeMillis() - 10 * 60 * 1000L
+            val existingReels = getCachedReels(context)
+
+            for (existing in existingReels) {
+                if (existing.lastModified() < recentCutoff) continue
+                val existingInfo = inspectMedia(existing) ?: continue
+                if (durationMs > 0L && abs(existingInfo.durationMs - durationMs) <= 350L) {
+                    // Same Reel at a different quality: keep only the larger (higher quality) file
+                    if (candidateFile.length() > existing.length()) {
+                        existing.delete()
+                        if (preferredTarget.exists()) preferredTarget.delete()
+                        candidateFile.renameTo(preferredTarget)
+                        enforceStorageLimit(context)
+                    } else {
+                        candidateFile.delete()
+                    }
+                    return
+                }
+            }
+
+            if (preferredTarget.exists()) preferredTarget.delete()
+            candidateFile.renameTo(preferredTarget)
+            enforceStorageLimit(context)
+        }
+    }
+
+    private data class MediaInfo(
+        val hasVideo: Boolean,
+        val hasAudio: Boolean,
+        val durationMs: Long
+    )
+
+    private fun inspectMedia(file: File): MediaInfo? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
+            val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            MediaInfo(hasVideo, hasAudio, durationMs)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
             }
         }
     }
@@ -267,8 +304,8 @@ object ReelCacheManager {
                 return false
             }
 
-            val tempMuxed = File(outputFile.parentFile, "${outputFile.name}.mux.tmp")
-            muxer = MediaMuxer(tempMuxed.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            if (outputFile.exists()) outputFile.delete()
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val outVideoTrack = muxer.addTrack(videoFormat)
             val outAudioTrack = muxer.addTrack(audioFormat)
             muxer.start()
@@ -303,9 +340,7 @@ object ReelCacheManager {
             muxer.stop()
             muxer.release()
             muxer = null
-
-            if (outputFile.exists()) outputFile.delete()
-            tempMuxed.renameTo(outputFile)
+            outputFile.exists() && outputFile.length() > MIN_VIDEO_BYTES
         } catch (_: Exception) {
             false
         } finally {
