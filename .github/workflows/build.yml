@@ -5,9 +5,6 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -22,6 +19,12 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      - name: Restore permanent signing keystore
+        uses: actions/cache@v4
+        with:
+          path: app/signing.keystore
+          key: reelcache-signing-keystore-v1
+
       - name: Generate permanent signing keystore if missing
         run: |
           if [ ! -f app/signing.keystore ]; then
@@ -34,11 +37,6 @@ jobs:
               -storepass android123 \
               -keypass android123 \
               -dname "CN=InstagramOffline, OU=Personal, O=Local, L=City, S=State, C=IN"
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add app/signing.keystore
-            git commit -m "Add permanent signing keystore"
-            git push
           fi
 
       - name: Setup Android SDK
