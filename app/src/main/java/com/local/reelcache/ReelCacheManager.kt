@@ -30,11 +30,12 @@ object ReelCacheManager {
     private const val PREFS_NAME = "reel_cache_prefs"
     private const val KEY_DATA_SAVER = "data_saver_enabled"
     private const val MAX_CACHE_BYTES = 1024L * 1024L * 1024L // 1 GB limit
-    private const val MIN_VIDEO_BYTES = 250_000L
+    private const val MIN_VIDEO_BYTES = 200_000L
+    private const val MIN_AUDIO_BYTES = 8_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Boolean>()
-    private val downloadSemaphore = Semaphore(2)
+    private val downloadSemaphore = Semaphore(4)
     private val muxLock = Any()
 
     private data class PendingTrack(
@@ -86,7 +87,7 @@ object ReelCacheManager {
         val appContext = context.applicationContext
         scope.launch {
             try {
-                delay(300)
+                delay(200)
                 if (isDataSaverEnabled(appContext)) return@launch
 
                 downloadSemaphore.withPermit {
@@ -112,7 +113,7 @@ object ReelCacheManager {
                             }
                         }
                         val completeDownload = expectedLength <= 0L || tempFile.length() >= expectedLength
-                        if (completeDownload && tempFile.length() > 60_000L) {
+                        if (completeDownload && tempFile.length() > MIN_AUDIO_BYTES) {
                             processDownloadedTrack(appContext, fileId, tempFile)
                         } else {
                             tempFile.delete()
@@ -137,10 +138,10 @@ object ReelCacheManager {
 
         val finalTarget = File(getCacheFolder(context), "$fileId.mp4")
 
-        // Progressive MP4 (already contains full video and audio)
+        // Progressive MP4 (already contains both video and audio)
         if (info.hasVideo && info.hasAudio) {
             if (tempFile.length() > MIN_VIDEO_BYTES) {
-                saveOrUpgradeUniqueReel(context, tempFile, finalTarget, info.durationMs)
+                saveOrUpgradeUniqueReel(context, tempFile, finalTarget, info.durationMs, hasAudio = true)
             } else {
                 tempFile.delete()
             }
@@ -162,16 +163,16 @@ object ReelCacheManager {
                     if (muxTracks(tempFile, matchingAudio.file, muxedOut)) {
                         tempFile.delete()
                         matchingAudio.file.delete()
-                        saveOrUpgradeUniqueReel(context, muxedOut, finalTarget, info.durationMs)
+                        saveOrUpgradeUniqueReel(context, muxedOut, finalTarget, info.durationMs, hasAudio = true)
                         return
                     }
                 }
                 pendingVideos[fileId] = PendingTrack(fileId, tempFile, info.durationMs)
                 scope.launch {
-                    delay(5000)
+                    delay(12000)
                     val stillWaiting = pendingVideos.remove(fileId)
                     if (stillWaiting != null && stillWaiting.file.exists()) {
-                        saveOrUpgradeUniqueReel(context, stillWaiting.file, finalTarget, info.durationMs)
+                        saveOrUpgradeUniqueReel(context, stillWaiting.file, finalTarget, info.durationMs, hasAudio = false)
                     }
                 }
             } else if (info.hasAudio) {
@@ -183,9 +184,14 @@ object ReelCacheManager {
                     if (muxTracks(matchingVideo.file, tempFile, muxedOut)) {
                         matchingVideo.file.delete()
                         tempFile.delete()
-                        saveOrUpgradeUniqueReel(context, muxedOut, videoTarget, matchingVideo.durationMs)
+                        saveOrUpgradeUniqueReel(context, muxedOut, videoTarget, matchingVideo.durationMs, hasAudio = true)
                         return
                     }
+                }
+                // Check if a silent video with matching duration was already saved earlier, and attach audio to it
+                if (attachAudioToSavedSilentReel(context, tempFile, info.durationMs)) {
+                    tempFile.delete()
+                    return
                 }
                 pendingAudios[fileId] = PendingTrack(fileId, tempFile, info.durationMs)
             }
@@ -193,11 +199,37 @@ object ReelCacheManager {
         }
     }
 
+    private fun attachAudioToSavedSilentReel(
+        context: Context,
+        audioFile: File,
+        audioDurationMs: Long
+    ): Boolean {
+        if (audioDurationMs <= 0L) return false
+        val recentCutoff = System.currentTimeMillis() - 10 * 60 * 1000L
+        for (existing in getCachedReels(context)) {
+            if (existing.lastModified() < recentCutoff) continue
+            val existingInfo = inspectMedia(existing) ?: continue
+            if (existingInfo.hasVideo && !existingInfo.hasAudio &&
+                abs(existingInfo.durationMs - audioDurationMs) <= 1200L
+            ) {
+                val muxedOut = File(getTempFolder(context), "${existing.nameWithoutExtension}.retro.mp4")
+                if (muxTracks(existing, audioFile, muxedOut)) {
+                    existing.delete()
+                    muxedOut.renameTo(existing)
+                    enforceStorageLimit(context)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private fun saveOrUpgradeUniqueReel(
         context: Context,
         candidateFile: File,
         preferredTarget: File,
-        durationMs: Long
+        durationMs: Long,
+        hasAudio: Boolean
     ) {
         synchronized(muxLock) {
             if (!candidateFile.exists()) return
@@ -207,8 +239,10 @@ object ReelCacheManager {
             for (existing in existingReels) {
                 if (existing.lastModified() < recentCutoff) continue
                 val existingInfo = inspectMedia(existing) ?: continue
-                if (durationMs > 0L && abs(existingInfo.durationMs - durationMs) <= 350L) {
-                    if (candidateFile.length() > existing.length()) {
+                if (durationMs > 0L && abs(existingInfo.durationMs - durationMs) <= 500L) {
+                    val audioUpgrade = hasAudio && !existingInfo.hasAudio
+                    val sameAudioState = hasAudio == existingInfo.hasAudio
+                    if (audioUpgrade || (sameAudioState && candidateFile.length() > existing.length())) {
                         existing.delete()
                         if (preferredTarget.exists()) preferredTarget.delete()
                         candidateFile.renameTo(preferredTarget)
@@ -257,11 +291,11 @@ object ReelCacheManager {
     ): PendingTrack? {
         if (targetDurationMs <= 0L) return null
         return pool.values.minByOrNull { abs(it.durationMs - targetDurationMs) }
-            ?.takeIf { abs(it.durationMs - targetDurationMs) <= 750L }
+            ?.takeIf { abs(it.durationMs - targetDurationMs) <= 1200L }
     }
 
     private fun cleanupStalePending() {
-        val cutoff = System.currentTimeMillis() - 20_000L
+        val cutoff = System.currentTimeMillis() - 45_000L
         pendingVideos.values.filter { it.timestamp < cutoff }.forEach {
             pendingVideos.remove(it.id)
             it.file.delete()
