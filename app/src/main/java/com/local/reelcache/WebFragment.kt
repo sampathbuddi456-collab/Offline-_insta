@@ -3,7 +3,11 @@ package com.local.reelcache
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -21,6 +25,22 @@ class WebFragment : Fragment() {
     private var webView: WebView? = null
     private lateinit var progressBar: ProgressBar
     private var defaultUserAgent: String = ""
+
+    private val autoScrollHandler = Handler(Looper.getMainLooper())
+    private var autoScrollStepsLeft = 0
+
+    private val autoScrollRunnable = object : Runnable {
+        override fun run() {
+            val wv = webView ?: return
+            if (ReelCacheManager.getBatchRemaining() <= 0 || autoScrollStepsLeft <= 0) {
+                autoScrollStepsLeft = 0
+                return
+            }
+            autoScrollStepsLeft--
+            performVerticalSwipeUp(wv)
+            autoScrollHandler.postDelayed(this, 3200L)
+        }
+    }
 
     private val passiveObserverScript = """
         (function() {
@@ -57,7 +77,6 @@ class WebFragment : Fragment() {
                 var baseKey = url.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
 
-                // Stop forwarding background prefetches once the current Reel has already been captured
                 if (currentUnlocked) return;
 
                 var now = Date.now();
@@ -69,7 +88,7 @@ class WebFragment : Fragment() {
                     }
                 }
                 candidateUrls.push({ baseKey: baseKey, url: url, time: now });
-                if (candidateUrls.length > 20) {
+                if (candidateUrls.length > 25) {
                     candidateUrls.shift();
                 }
             }
@@ -172,7 +191,7 @@ class WebFragment : Fragment() {
                     currentUnlocked = false;
                 }
 
-                if (!currentUnlocked && visibleVideo.currentTime >= 1.5) {
+                if (!currentUnlocked && visibleVideo.currentTime >= 1.2) {
                     currentUnlocked = true;
 
                     var directSrc = visibleVideo.currentSrc || visibleVideo.src || '';
@@ -180,8 +199,7 @@ class WebFragment : Fragment() {
                         sendUrl(directSrc);
                     }
 
-                    // Only send the 4 most recent streams from the past 4 seconds (current Reel video + audio)
-                    var cutoff = activeStartTime - 4000;
+                    var cutoff = activeStartTime - 5000;
                     var recent = [];
                     for (var i = 0; i < candidateUrls.length; i++) {
                         if (candidateUrls[i].time >= cutoff) {
@@ -196,7 +214,7 @@ class WebFragment : Fragment() {
                     }
                     candidateUrls = [];
                 }
-            }, 350);
+            }, 300);
         })();
     """.trimIndent()
 
@@ -264,6 +282,44 @@ class WebFragment : Fragment() {
         return view
     }
 
+    fun startAutoPreload10() {
+        val wv = webView ?: return
+        autoScrollHandler.removeCallbacks(autoScrollRunnable)
+        autoScrollStepsLeft = 14
+
+        val currentUrl = wv.url ?: ""
+        if (!currentUrl.contains("/reels")) {
+            wv.loadUrl("https://www.instagram.com/reels/")
+            autoScrollHandler.postDelayed(autoScrollRunnable, 4000L)
+        } else {
+            autoScrollHandler.postDelayed(autoScrollRunnable, 1500L)
+        }
+    }
+
+    fun stopAutoPreload() {
+        autoScrollStepsLeft = 0
+        autoScrollHandler.removeCallbacks(autoScrollRunnable)
+    }
+
+    private fun performVerticalSwipeUp(wv: WebView) {
+        val width = wv.width.takeIf { it > 0 } ?: return
+        val height = wv.height.takeIf { it > 0 } ?: return
+        val x = width * 0.5f
+        val startY = height * 0.78f
+        val endY = height * 0.22f
+        val downTime = SystemClock.uptimeMillis()
+
+        wv.dispatchTouchEvent(MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, startY, 0))
+        val steps = 8
+        for (i in 1..steps) {
+            val t = downTime + (i * 22L)
+            val y = startY + ((endY - startY) * (i.toFloat() / steps))
+            wv.dispatchTouchEvent(MotionEvent.obtain(downTime, t, MotionEvent.ACTION_MOVE, x, y, 0))
+        }
+        val upTime = downTime + ((steps + 1) * 22L)
+        wv.dispatchTouchEvent(MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, endY, 0))
+    }
+
     fun canGoBack(): Boolean = webView?.canGoBack() == true
 
     fun goBack() {
@@ -271,6 +327,7 @@ class WebFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        stopAutoPreload()
         webView?.destroy()
         webView = null
         super.onDestroyView()
