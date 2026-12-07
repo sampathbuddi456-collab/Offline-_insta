@@ -6,7 +6,10 @@ import android.webkit.CookieManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -17,8 +20,10 @@ import java.util.concurrent.ConcurrentHashMap
 object ReelCacheManager {
 
     private const val MAX_CACHE_BYTES = 1024L * 1024L * 1024L // 1 GB limit
+    private const val MIN_VIDEO_BYTES = 150_000L // Skip tiny audio/preview fragments
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val inFlight = ConcurrentHashMap<String, Boolean>()
+    private val downloadSemaphore = Semaphore(2)
 
     fun getCacheFolder(context: Context): File {
         val dir = File(context.cacheDir, "reels")
@@ -34,40 +39,44 @@ object ReelCacheManager {
         val fileId = hashUrlPath(cleanUrl)
         val targetFile = File(getCacheFolder(context), "$fileId.mp4")
 
-        if (targetFile.exists() && targetFile.length() > 50_000L) return
+        if (targetFile.exists() && targetFile.length() > MIN_VIDEO_BYTES) return
         if (inFlight.putIfAbsent(fileId, true) != null) return
 
         val appContext = context.applicationContext
         scope.launch {
             try {
-                val tempFile = File(getCacheFolder(appContext), "$fileId.tmp")
-                val connection = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 15000
-                    readTimeout = 20000
-                    setRequestProperty("User-Agent", userAgent)
-                    val cookies = CookieManager.getInstance().getCookie(cleanUrl)
-                    if (!cookies.isNullOrEmpty()) {
-                        setRequestProperty("Cookie", cookies)
-                    }
-                }
-
-                connection.connect()
-                if (connection.responseCode in 200..299) {
-                    connection.inputStream.use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            input.copyTo(output, bufferSize = 16 * 1024)
+                // Give foreground WebView playback priority first
+                delay(800)
+                downloadSemaphore.withPermit {
+                    val tempFile = File(getCacheFolder(appContext), "$fileId.tmp")
+                    val connection = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 15000
+                        readTimeout = 20000
+                        setRequestProperty("User-Agent", userAgent)
+                        val cookies = CookieManager.getInstance().getCookie(cleanUrl)
+                        if (!cookies.isNullOrEmpty()) {
+                            setRequestProperty("Cookie", cookies)
                         }
                     }
-                    if (tempFile.length() > 50_000L) {
-                        if (targetFile.exists()) targetFile.delete()
-                        tempFile.renameTo(targetFile)
-                        enforceStorageLimit(appContext)
-                    } else {
-                        tempFile.delete()
+
+                    connection.connect()
+                    if (connection.responseCode in 200..299) {
+                        connection.inputStream.use { input ->
+                            FileOutputStream(tempFile).use { output ->
+                                input.copyTo(output, bufferSize = 16 * 1024)
+                            }
+                        }
+                        if (tempFile.length() > MIN_VIDEO_BYTES) {
+                            if (targetFile.exists()) targetFile.delete()
+                            tempFile.renameTo(targetFile)
+                            enforceStorageLimit(appContext)
+                        } else {
+                            tempFile.delete()
+                        }
                     }
+                    connection.disconnect()
                 }
-                connection.disconnect()
             } catch (_: Exception) {
                 // Ignore failed or aborted partial streams
             } finally {
@@ -78,7 +87,7 @@ object ReelCacheManager {
 
     fun getCachedReels(context: Context): List<File> {
         val files = getCacheFolder(context).listFiles { file ->
-            file.isFile && file.name.endsWith(".mp4") && file.length() > 50_000L
+            file.isFile && file.name.endsWith(".mp4") && file.length() > MIN_VIDEO_BYTES
         } ?: return emptyList()
         return files.sortedByDescending { it.lastModified() }
     }
