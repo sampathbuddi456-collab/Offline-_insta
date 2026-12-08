@@ -5,9 +5,7 @@ import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.view.LayoutInflater
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -38,7 +36,7 @@ class WebFragment : Fragment() {
             }
             autoScrollStepsLeft--
             advanceToNextReel(wv)
-            autoScrollHandler.postDelayed(this, 3600L)
+            autoScrollHandler.postDelayed(this, 3800L)
         }
     }
 
@@ -77,9 +75,12 @@ class WebFragment : Fragment() {
                 var baseKey = url.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
 
-                if (currentUnlocked && !window.__batchPreloadActive) return;
-
                 var now = Date.now();
+                // Allow late-arriving audio tracks for the active Reel within 5 seconds of unlock
+                if (currentUnlocked && !window.__batchPreloadActive && (now - activeStartTime) > 6500) {
+                    return;
+                }
+
                 for (var i = 0; i < candidateUrls.length; i++) {
                     if (candidateUrls[i].baseKey === baseKey) {
                         candidateUrls[i].url = url;
@@ -88,7 +89,7 @@ class WebFragment : Fragment() {
                     }
                 }
                 candidateUrls.push({ baseKey: baseKey, url: url, time: now });
-                if (candidateUrls.length > 30) {
+                if (candidateUrls.length > 40) {
                     candidateUrls.shift();
                 }
             }
@@ -174,12 +175,10 @@ class WebFragment : Fragment() {
                 }
                 if (best) return best;
 
-                // When WebFragment is hidden in Cache tab during 10+ batch preload, WebView layout may be 0x0
                 if (window.__batchPreloadActive) {
                     for (var j = videos.length - 1; j >= 0; j--) {
                         var candidate = videos[j];
                         if (candidate.src || candidate.currentSrc || candidate.readyState >= 1) {
-                            candidate.muted = true;
                             candidate.play().catch(function() {});
                             return candidate;
                         }
@@ -219,14 +218,14 @@ class WebFragment : Fragment() {
                         sendUrl(directSrc);
                     }
 
-                    var cutoff = activeStartTime - (isBatch ? 8000 : 5000);
+                    var cutoff = activeStartTime - (isBatch ? 8000 : 6000);
                     var recent = [];
                     for (var i = 0; i < candidateUrls.length; i++) {
                         if (candidateUrls[i].time >= cutoff) {
                             recent.push(candidateUrls[i]);
                         }
                     }
-                    var limit = isBatch ? 6 : 4;
+                    var limit = isBatch ? 10 : 8;
                     if (recent.length > limit) {
                         recent = recent.slice(recent.length - limit);
                     }
@@ -311,7 +310,6 @@ class WebFragment : Fragment() {
         wv.onResume()
         wv.resumeTimers()
         if (!hidden) {
-            // Auto-resume the foreground video when switching back from Saved Reels
             wv.evaluateJavascript(
                 """
                 (function() {
@@ -321,7 +319,10 @@ class WebFragment : Fragment() {
                         var v = videos[i];
                         var r = v.getBoundingClientRect();
                         if (r.height > 150 && r.bottom > 150 && r.top < vh - 150) {
-                            v.play().catch(function() {});
+                            v.muted = false;
+                            if (v.paused) {
+                                v.play().catch(function() {});
+                            }
                             break;
                         }
                     }
@@ -360,37 +361,30 @@ class WebFragment : Fragment() {
         wv.onResume()
         wv.resumeTimers()
 
-        // 1. JS wheel + ArrowDown advances Instagram Reels even while WebView is hidden in Cache tab
+        // Scroll the Reels container directly without dispatching synthetic touch taps that pause/mute Instagram's player
         wv.evaluateJavascript(
             """
             (function() {
                 window.__batchPreloadActive = true;
-                var target = document.elementFromPoint((window.innerWidth || 360) / 2, (window.innerHeight || 640) / 2) || document.body;
-                target.dispatchEvent(new WheelEvent('wheel', { deltaY: 700, bubbles: true, cancelable: true }));
+                var vh = window.innerHeight || 640;
+                var scrolled = false;
+                var all = document.querySelectorAll('div, main, section');
+                for (var i = 0; i < all.length; i++) {
+                    var el = all[i];
+                    if (el.scrollHeight > el.clientHeight + 200 && el.clientHeight >= vh * 0.7) {
+                        el.scrollBy({ top: el.clientHeight, behavior: 'smooth' });
+                        scrolled = true;
+                        break;
+                    }
+                }
+                if (!scrolled) {
+                    window.scrollBy({ top: vh, behavior: 'smooth' });
+                }
                 document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true }));
-                window.scrollBy(0, window.innerHeight || 640);
             })();
             """.trimIndent(),
             null
         )
-
-        // 2. Also dispatch a vertical swipe gesture when WebView is laid out
-        val width = wv.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val height = wv.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        val x = width * 0.5f
-        val startY = height * 0.78f
-        val endY = height * 0.22f
-        val downTime = SystemClock.uptimeMillis()
-
-        wv.dispatchTouchEvent(MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, startY, 0))
-        val steps = 8
-        for (i in 1..steps) {
-            val t = downTime + (i * 20L)
-            val y = startY + ((endY - startY) * (i.toFloat() / steps))
-            wv.dispatchTouchEvent(MotionEvent.obtain(downTime, t, MotionEvent.ACTION_MOVE, x, y, 0))
-        }
-        val upTime = downTime + ((steps + 1) * 20L)
-        wv.dispatchTouchEvent(MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, x, endY, 0))
     }
 
     fun canGoBack(): Boolean = webView?.canGoBack() == true
