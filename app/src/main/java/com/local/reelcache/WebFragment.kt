@@ -36,7 +36,7 @@ class WebFragment : Fragment() {
             }
             autoScrollStepsLeft--
             advanceToNextReel(wv)
-            autoScrollHandler.postDelayed(this, 3800L)
+            autoScrollHandler.postDelayed(this, 3200L)
         }
     }
 
@@ -55,43 +55,101 @@ class WebFragment : Fragment() {
             function isMediaUrl(url) {
                 if (!url || typeof url !== 'string') return false;
                 if (url.indexOf('http') !== 0) return false;
+                if (url.indexOf('.jpg') !== -1 || url.indexOf('.webp') !== -1 || url.indexOf('.png') !== -1) return false;
                 return url.indexOf('.mp4') !== -1 ||
-                       url.indexOf('cdninstagram') !== -1 ||
-                       url.indexOf('fbcdn') !== -1;
+                       (url.indexOf('cdninstagram') !== -1 && url.indexOf('video') !== -1) ||
+                       (url.indexOf('fbcdn') !== -1 && url.indexOf('video') !== -1);
             }
 
             function sendUrl(url) {
                 if (!isMediaUrl(url)) return;
-                var baseKey = url.split('?')[0];
+                var clean = url.replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+                var baseKey = clean.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
                 sentBaseKeys[baseKey] = true;
                 try {
-                    window.ReelBridge.onVideoUrl(url);
+                    window.ReelBridge.onVideoUrl(clean);
                 } catch (e) {}
             }
 
             function recordCandidate(url) {
                 if (!isMediaUrl(url)) return;
-                var baseKey = url.split('?')[0];
+                var clean = url.replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+                var baseKey = clean.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
 
+                // In 10+ batch mode, save immediately even if <video> is paused in background
+                if (window.__batchPreloadActive) {
+                    sendUrl(clean);
+                    return;
+                }
+
                 var now = Date.now();
-                // Allow late-arriving audio tracks for the active Reel within 5 seconds of unlock
-                if (currentUnlocked && !window.__batchPreloadActive && (now - activeStartTime) > 6500) {
+                if (currentUnlocked && (now - activeStartTime) <= 6500) {
+                    sendUrl(clean);
                     return;
                 }
 
                 for (var i = 0; i < candidateUrls.length; i++) {
                     if (candidateUrls[i].baseKey === baseKey) {
-                        candidateUrls[i].url = url;
+                        candidateUrls[i].url = clean;
                         candidateUrls[i].time = now;
                         return;
                     }
                 }
-                candidateUrls.push({ baseKey: baseKey, url: url, time: now });
+                candidateUrls.push({ baseKey: baseKey, url: clean, time: now });
                 if (candidateUrls.length > 40) {
                     candidateUrls.shift();
                 }
+            }
+
+            function extractUrlsFromJsonText(text) {
+                if (!text || typeof text !== 'string') return;
+                if (text.indexOf('cdninstagram') === -1 && text.indexOf('fbcdn') === -1) return;
+                var matches = text.match(/https?:\\\/\\\/[^"'\s<>]+\.mp4[^"'\s<>]*|https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/g);
+                if (!matches) return;
+                for (var i = 0; i < matches.length; i++) {
+                    recordCandidate(matches[i]);
+                }
+            }
+
+            // Hook fetch() to capture Instagram feed JSON URLs before video playback starts
+            if (window.fetch) {
+                var origFetch = window.fetch;
+                window.fetch = function() {
+                    var reqUrl = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url);
+                    if (reqUrl) recordCandidate(reqUrl);
+                    return origFetch.apply(this, arguments).then(function(response) {
+                        try {
+                            var ct = response.headers && response.headers.get('content-type');
+                            if (ct && (ct.indexOf('json') !== -1 || ct.indexOf('text') !== -1)) {
+                                response.clone().text().then(extractUrlsFromJsonText).catch(function() {});
+                            }
+                        } catch (e) {}
+                        return response;
+                    });
+                };
+            }
+
+            // Hook XMLHttpRequest for API responses and media chunk requests
+            if (window.XMLHttpRequest) {
+                var origOpen = XMLHttpRequest.prototype.open;
+                var origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                    this.__reqUrl = url;
+                    return origOpen.apply(this, arguments);
+                };
+                XMLHttpRequest.prototype.send = function() {
+                    if (this.__reqUrl) recordCandidate(this.__reqUrl);
+                    this.addEventListener('load', function() {
+                        try {
+                            if (typeof this.responseText === 'string') {
+                                extractUrlsFromJsonText(this.responseText);
+                            }
+                        } catch (e) {}
+                    });
+                    return origSend.apply(this, arguments);
+                };
             }
 
             function drainResourceEntries() {
@@ -154,10 +212,8 @@ class WebFragment : Fragment() {
                 return false;
             }
 
-            function findTargetVideo() {
+            function findForegroundPlayingVideo() {
                 var videos = document.querySelectorAll('video');
-                if (videos.length === 0) return null;
-
                 var vh = window.innerHeight || document.documentElement.clientHeight;
                 var best = null;
                 var bestScore = 0;
@@ -173,18 +229,7 @@ class WebFragment : Fragment() {
                         best = v;
                     }
                 }
-                if (best) return best;
-
-                if (window.__batchPreloadActive) {
-                    for (var j = videos.length - 1; j >= 0; j--) {
-                        var candidate = videos[j];
-                        if (candidate.src || candidate.currentSrc || candidate.readyState >= 1) {
-                            candidate.play().catch(function() {});
-                            return candidate;
-                        }
-                    }
-                }
-                return null;
+                return best;
             }
 
             setInterval(function() {
@@ -196,38 +241,40 @@ class WebFragment : Fragment() {
                 }
 
                 drainResourceEntries();
-                var targetVideo = findTargetVideo();
-                if (!targetVideo) return;
 
-                if (targetVideo !== activeVideo) {
-                    activeVideo = targetVideo;
+                if (window.__batchPreloadActive) {
+                    while (candidateUrls.length > 0) {
+                        sendUrl(candidateUrls.shift().url);
+                    }
+                    return;
+                }
+
+                var visibleVideo = findForegroundPlayingVideo();
+                if (!visibleVideo) return;
+
+                if (visibleVideo !== activeVideo) {
+                    activeVideo = visibleVideo;
                     activeStartTime = Date.now();
                     currentUnlocked = false;
                 }
 
-                var isBatch = !!window.__batchPreloadActive;
-                var readyToCapture = isBatch
-                    ? (targetVideo.currentTime >= 0.2 || targetVideo.readyState >= 2)
-                    : (targetVideo.currentTime >= 1.2);
-
-                if (!currentUnlocked && readyToCapture) {
+                if (!currentUnlocked && visibleVideo.currentTime >= 1.2) {
                     currentUnlocked = true;
 
-                    var directSrc = targetVideo.currentSrc || targetVideo.src || '';
+                    var directSrc = visibleVideo.currentSrc || visibleVideo.src || '';
                     if (directSrc.indexOf('http') === 0) {
                         sendUrl(directSrc);
                     }
 
-                    var cutoff = activeStartTime - (isBatch ? 8000 : 6000);
+                    var cutoff = activeStartTime - 6000;
                     var recent = [];
                     for (var i = 0; i < candidateUrls.length; i++) {
                         if (candidateUrls[i].time >= cutoff) {
                             recent.push(candidateUrls[i]);
                         }
                     }
-                    var limit = isBatch ? 10 : 8;
-                    if (recent.length > limit) {
-                        recent = recent.slice(recent.length - limit);
+                    if (recent.length > 8) {
+                        recent = recent.slice(recent.length - 8);
                     }
                     for (var j = 0; j < recent.length; j++) {
                         sendUrl(recent[j].url);
@@ -345,9 +392,10 @@ class WebFragment : Fragment() {
         val currentUrl = wv.url ?: ""
         if (!currentUrl.contains("/reels")) {
             wv.loadUrl("https://www.instagram.com/reels/")
-            autoScrollHandler.postDelayed(autoScrollRunnable, 4200L)
+            autoScrollHandler.postDelayed(autoScrollRunnable, 3800L)
         } else {
-            autoScrollHandler.postDelayed(autoScrollRunnable, 1200L)
+            advanceToNextReel(wv)
+            autoScrollHandler.postDelayed(autoScrollRunnable, 3000L)
         }
     }
 
@@ -361,7 +409,6 @@ class WebFragment : Fragment() {
         wv.onResume()
         wv.resumeTimers()
 
-        // Scroll the Reels container directly without dispatching synthetic touch taps that pause/mute Instagram's player
         wv.evaluateJavascript(
             """
             (function() {
