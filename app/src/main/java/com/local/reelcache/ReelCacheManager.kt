@@ -34,7 +34,7 @@ object ReelCacheManager {
     private const val MIN_VIDEO_BYTES = 200_000L
     private const val MIN_AUDIO_BYTES = 8_000L
     private const val NORMAL_MAX_IN_FLIGHT = 12
-    private const val BATCH_MAX_IN_FLIGHT = 24
+    private const val BATCH_MAX_IN_FLIGHT = 28
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
