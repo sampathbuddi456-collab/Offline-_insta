@@ -30,29 +30,30 @@ class WebFragment : Fragment() {
     private val batchPollRunnable = object : Runnable {
         override fun run() {
             val wv = webView ?: return
-            if (ReelCacheManager.getBatchRemaining() <= 0 || batchNudgeCount >= 14) {
+            if (ReelCacheManager.getBatchRemaining() <= 0 || batchNudgeCount >= 50) {
                 stopAutoPreload()
                 return
             }
             wv.onResume()
             wv.resumeTimers()
-            // Advance 1 slot only if no new media URLs arrived in the past 2.8s (triggers Instagram's next 3-4 Reel fetch)
+            // Advance 1 slot whenever no new media URLs arrived in the past 2.5s
             wv.evaluateJavascript(
                 """
                 (function() {
                     window.__batchPreloadActive = true;
                     var now = Date.now();
-                    if (!window.__lastMediaCaptureTime || (now - window.__lastMediaCaptureTime) > 2800) {
-                        var vh = window.innerHeight || 640;
+                    if (!window.__lastMediaCaptureTime || (now - window.__lastMediaCaptureTime) > 2500) {
+                        var vh = Math.max(window.innerHeight || 0, 640);
                         var advanced = false;
                         var all = document.querySelectorAll('div, main, section');
                         for (var i = 0; i < all.length; i++) {
                             var el = all[i];
                             var st = window.getComputedStyle(el);
                             if ((st.overflowY === 'scroll' || st.overflowY === 'auto') &&
-                                el.scrollHeight > el.clientHeight + 200 &&
-                                el.clientHeight >= vh * 0.6) {
-                                el.scrollTop += el.clientHeight;
+                                el.scrollHeight > el.clientHeight + 150 &&
+                                el.clientHeight >= vh * 0.5) {
+                                var step = Math.max(el.clientHeight, vh);
+                                el.scrollTop += step;
                                 advanced = true;
                                 break;
                             }
@@ -60,6 +61,13 @@ class WebFragment : Fragment() {
                         if (!advanced) {
                             window.scrollBy(0, vh);
                         }
+                        var target = document.elementFromPoint(180, Math.floor(vh / 2)) || document.body;
+                        try {
+                            target.dispatchEvent(new WheelEvent('wheel', { deltaY: vh, bubbles: true, cancelable: true }));
+                        } catch (e) {}
+                        try {
+                            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true }));
+                        } catch (e) {}
                         window.__lastMediaCaptureTime = now;
                     }
                     if (!window.__webTabVisible) {
@@ -73,7 +81,7 @@ class WebFragment : Fragment() {
                 null
             )
             batchNudgeCount++
-            batchPollHandler.postDelayed(this, 3200L)
+            batchPollHandler.postDelayed(this, 3000L)
         }
     }
 
@@ -91,6 +99,11 @@ class WebFragment : Fragment() {
             window.__webTabVisible = true;
             window.__batchPreloadActive = false;
             window.__lastMediaCaptureTime = 0;
+
+            window.__resetCapturedHistory = function() {
+                sentBaseKeys = {};
+                candidateUrls = [];
+            };
 
             function isMediaUrl(url) {
                 if (!url || typeof url !== 'string') return false;
@@ -125,7 +138,7 @@ class WebFragment : Fragment() {
                 }
 
                 var now = Date.now();
-                if (currentUnlocked && (now - activeStartTime) <= 6500) {
+                if (currentUnlocked && (now - activeStartTime) <= 8000) {
                     sendUrl(clean);
                     return;
                 }
@@ -331,15 +344,15 @@ class WebFragment : Fragment() {
                         sendUrl(directSrc);
                     }
 
-                    var cutoff = activeStartTime - 6000;
+                    var cutoff = activeStartTime - 7000;
                     var recent = [];
                     for (var i = 0; i < candidateUrls.length; i++) {
                         if (candidateUrls[i].time >= cutoff) {
                             recent.push(candidateUrls[i]);
                         }
                     }
-                    if (recent.length > 8) {
-                        recent = recent.slice(recent.length - 8);
+                    if (recent.length > 10) {
+                        recent = recent.slice(recent.length - 10);
                     }
                     for (var j = 0; j < recent.length; j++) {
                         sendUrl(recent[j].url);
@@ -378,6 +391,13 @@ class WebFragment : Fragment() {
         }
 
         webView?.addJavascriptInterface(ReelJsBridge(), "ReelBridge")
+
+        ReelCacheManager.onSilentReelRetryListener = {
+            webView?.evaluateJavascript(
+                "if (window.__resetCapturedHistory) window.__resetCapturedHistory();",
+                null
+            )
+        }
 
         webView?.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -469,9 +489,9 @@ class WebFragment : Fragment() {
         val currentUrl = wv.url ?: ""
         if (!currentUrl.contains("/reels")) {
             wv.loadUrl("https://www.instagram.com/reels/")
-            batchPollHandler.postDelayed(batchPollRunnable, 3800L)
+            batchPollHandler.postDelayed(batchPollRunnable, 3500L)
         } else {
-            batchPollHandler.postDelayed(batchPollRunnable, 2800L)
+            batchPollHandler.postDelayed(batchPollRunnable, 2200L)
         }
     }
 
@@ -512,6 +532,7 @@ class WebFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        ReelCacheManager.onSilentReelRetryListener = null
         stopAutoPreload()
         webView?.destroy()
         webView = null
