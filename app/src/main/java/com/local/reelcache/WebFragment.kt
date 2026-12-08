@@ -36,7 +36,7 @@ class WebFragment : Fragment() {
             }
             autoScrollStepsLeft--
             advanceToNextReel(wv)
-            autoScrollHandler.postDelayed(this, 3200L)
+            autoScrollHandler.postDelayed(this, 3600L)
         }
     }
 
@@ -51,6 +51,8 @@ class WebFragment : Fragment() {
             var activeStartTime = 0;
             var currentUnlocked = false;
             var lastPath = window.location.pathname;
+            window.__batchTargetVideo = null;
+            window.__webTabVisible = true;
 
             function isMediaUrl(url) {
                 if (!url || typeof url !== 'string') return false;
@@ -63,93 +65,36 @@ class WebFragment : Fragment() {
 
             function sendUrl(url) {
                 if (!isMediaUrl(url)) return;
-                var clean = url.replace(/\\u0026/g, '&').replace(/\\\//g, '/');
-                var baseKey = clean.split('?')[0];
+                var baseKey = url.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
                 sentBaseKeys[baseKey] = true;
                 try {
-                    window.ReelBridge.onVideoUrl(clean);
+                    window.ReelBridge.onVideoUrl(url);
                 } catch (e) {}
             }
 
             function recordCandidate(url) {
                 if (!isMediaUrl(url)) return;
-                var clean = url.replace(/\\u0026/g, '&').replace(/\\\//g, '/');
-                var baseKey = clean.split('?')[0];
+                var baseKey = url.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
-
-                // In 10+ batch mode, save immediately even if <video> is paused in background
-                if (window.__batchPreloadActive) {
-                    sendUrl(clean);
-                    return;
-                }
 
                 var now = Date.now();
                 if (currentUnlocked && (now - activeStartTime) <= 6500) {
-                    sendUrl(clean);
+                    sendUrl(url);
                     return;
                 }
 
                 for (var i = 0; i < candidateUrls.length; i++) {
                     if (candidateUrls[i].baseKey === baseKey) {
-                        candidateUrls[i].url = clean;
+                        candidateUrls[i].url = url;
                         candidateUrls[i].time = now;
                         return;
                     }
                 }
-                candidateUrls.push({ baseKey: baseKey, url: clean, time: now });
+                candidateUrls.push({ baseKey: baseKey, url: url, time: now });
                 if (candidateUrls.length > 40) {
                     candidateUrls.shift();
                 }
-            }
-
-            function extractUrlsFromJsonText(text) {
-                if (!text || typeof text !== 'string') return;
-                if (text.indexOf('cdninstagram') === -1 && text.indexOf('fbcdn') === -1) return;
-                var matches = text.match(/https?:\\\/\\\/[^"'\s<>]+\.mp4[^"'\s<>]*|https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/g);
-                if (!matches) return;
-                for (var i = 0; i < matches.length; i++) {
-                    recordCandidate(matches[i]);
-                }
-            }
-
-            // Hook fetch() to capture Instagram feed JSON URLs before video playback starts
-            if (window.fetch) {
-                var origFetch = window.fetch;
-                window.fetch = function() {
-                    var reqUrl = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url);
-                    if (reqUrl) recordCandidate(reqUrl);
-                    return origFetch.apply(this, arguments).then(function(response) {
-                        try {
-                            var ct = response.headers && response.headers.get('content-type');
-                            if (ct && (ct.indexOf('json') !== -1 || ct.indexOf('text') !== -1)) {
-                                response.clone().text().then(extractUrlsFromJsonText).catch(function() {});
-                            }
-                        } catch (e) {}
-                        return response;
-                    });
-                };
-            }
-
-            // Hook XMLHttpRequest for API responses and media chunk requests
-            if (window.XMLHttpRequest) {
-                var origOpen = XMLHttpRequest.prototype.open;
-                var origSend = XMLHttpRequest.prototype.send;
-                XMLHttpRequest.prototype.open = function(method, url) {
-                    this.__reqUrl = url;
-                    return origOpen.apply(this, arguments);
-                };
-                XMLHttpRequest.prototype.send = function() {
-                    if (this.__reqUrl) recordCandidate(this.__reqUrl);
-                    this.addEventListener('load', function() {
-                        try {
-                            if (typeof this.responseText === 'string') {
-                                extractUrlsFromJsonText(this.responseText);
-                            }
-                        } catch (e) {}
-                    });
-                    return origSend.apply(this, arguments);
-                };
             }
 
             function drainResourceEntries() {
@@ -177,6 +122,30 @@ class WebFragment : Fragment() {
                     });
                     observer.observe({ entryTypes: ['resource'] });
                 } catch (e) {}
+            }
+
+            function ensureUnmutedIfForeground(v) {
+                if (!v || !window.__webTabVisible || window.__batchPreloadActive) return;
+                try {
+                    if (v.muted) v.muted = false;
+                    if (v.volume < 1.0) v.volume = 1.0;
+                } catch (e) {}
+
+                // Sync Instagram's UI audio toggle if it still shows "Audio is muted"
+                if (!v.__unmuteBtnChecked) {
+                    v.__unmuteBtnChecked = true;
+                    try {
+                        var muteIcons = document.querySelectorAll('[aria-label*="Audio is muted"], [aria-label*="Unmute"]');
+                        for (var i = 0; i < muteIcons.length; i++) {
+                            var btn = muteIcons[i].closest('button, [role="button"]') || muteIcons[i];
+                            var r = btn.getBoundingClientRect();
+                            if (r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= (window.innerHeight || 900)) {
+                                btn.click();
+                                break;
+                            }
+                        }
+                    } catch (e) {}
+                }
             }
 
             function isVideoActuallyVisible(v) {
@@ -212,7 +181,7 @@ class WebFragment : Fragment() {
                 return false;
             }
 
-            function findForegroundPlayingVideo() {
+            function findTargetVideo() {
                 var videos = document.querySelectorAll('video');
                 var vh = window.innerHeight || document.documentElement.clientHeight;
                 var best = null;
@@ -229,7 +198,28 @@ class WebFragment : Fragment() {
                         best = v;
                     }
                 }
-                return best;
+                if (best) return best;
+
+                // Fallback when WebFragment is hidden in Cache tab during 10+ batch preload
+                if (window.__batchPreloadActive) {
+                    var target = window.__batchTargetVideo;
+                    if (target && document.body.contains(target)) {
+                        target.muted = true;
+                        if (target.paused) {
+                            target.play().catch(function() {});
+                        }
+                        return target;
+                    }
+                    if (videos.length > 0) {
+                        var lastVid = videos[videos.length - 1];
+                        lastVid.muted = true;
+                        if (lastVid.paused) {
+                            lastVid.play().catch(function() {});
+                        }
+                        return lastVid;
+                    }
+                }
+                return null;
             }
 
             setInterval(function() {
@@ -241,27 +231,25 @@ class WebFragment : Fragment() {
                 }
 
                 drainResourceEntries();
+                var targetVideo = findTargetVideo();
+                if (!targetVideo) return;
 
-                if (window.__batchPreloadActive) {
-                    while (candidateUrls.length > 0) {
-                        sendUrl(candidateUrls.shift().url);
-                    }
-                    return;
-                }
-
-                var visibleVideo = findForegroundPlayingVideo();
-                if (!visibleVideo) return;
-
-                if (visibleVideo !== activeVideo) {
-                    activeVideo = visibleVideo;
+                if (targetVideo !== activeVideo) {
+                    activeVideo = targetVideo;
                     activeStartTime = Date.now();
                     currentUnlocked = false;
+                    targetVideo.__unmuteBtnChecked = false;
                 }
 
-                if (!currentUnlocked && visibleVideo.currentTime >= 1.2) {
+                ensureUnmutedIfForeground(targetVideo);
+
+                var isBatch = !!window.__batchPreloadActive;
+                var minPlaySec = isBatch ? 0.8 : 1.2;
+
+                if (!currentUnlocked && targetVideo.currentTime >= minPlaySec) {
                     currentUnlocked = true;
 
-                    var directSrc = visibleVideo.currentSrc || visibleVideo.src || '';
+                    var directSrc = targetVideo.currentSrc || targetVideo.src || '';
                     if (directSrc.indexOf('http') === 0) {
                         sendUrl(directSrc);
                     }
@@ -273,8 +261,9 @@ class WebFragment : Fragment() {
                             recent.push(candidateUrls[i]);
                         }
                     }
-                    if (recent.length > 8) {
-                        recent = recent.slice(recent.length - 8);
+                    var limit = isBatch ? 10 : 8;
+                    if (recent.length > limit) {
+                        recent = recent.slice(recent.length - limit);
                     }
                     for (var j = 0; j < recent.length; j++) {
                         sendUrl(recent[j].url);
@@ -330,8 +319,12 @@ class WebFragment : Fragment() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 val isBatch = ReelCacheManager.getBatchRemaining() > 0
+                val isVisible = !isHidden
                 view?.evaluateJavascript(passiveObserverScript, null)
-                view?.evaluateJavascript("window.__batchPreloadActive = $isBatch;", null)
+                view?.evaluateJavascript(
+                    "window.__batchPreloadActive = $isBatch; window.__webTabVisible = $isVisible;",
+                    null
+                )
                 CookieManager.getInstance().flush()
             }
 
@@ -356,6 +349,9 @@ class WebFragment : Fragment() {
         val wv = webView ?: return
         wv.onResume()
         wv.resumeTimers()
+        val isVisible = !hidden
+        wv.evaluateJavascript("window.__webTabVisible = $isVisible;", null)
+
         if (!hidden) {
             wv.evaluateJavascript(
                 """
@@ -367,6 +363,8 @@ class WebFragment : Fragment() {
                         var r = v.getBoundingClientRect();
                         if (r.height > 150 && r.bottom > 150 && r.top < vh - 150) {
                             v.muted = false;
+                            v.volume = 1.0;
+                            v.__unmuteBtnChecked = false;
                             if (v.paused) {
                                 v.play().catch(function() {});
                             }
@@ -383,7 +381,7 @@ class WebFragment : Fragment() {
     fun startAutoPreload10() {
         val wv = webView ?: return
         autoScrollHandler.removeCallbacks(autoScrollRunnable)
-        autoScrollStepsLeft = 15
+        autoScrollStepsLeft = 16
 
         wv.onResume()
         wv.resumeTimers()
@@ -392,17 +390,42 @@ class WebFragment : Fragment() {
         val currentUrl = wv.url ?: ""
         if (!currentUrl.contains("/reels")) {
             wv.loadUrl("https://www.instagram.com/reels/")
-            autoScrollHandler.postDelayed(autoScrollRunnable, 3800L)
+            autoScrollHandler.postDelayed(autoScrollRunnable, 4000L)
         } else {
             advanceToNextReel(wv)
-            autoScrollHandler.postDelayed(autoScrollRunnable, 3000L)
+            autoScrollHandler.postDelayed(autoScrollRunnable, 3400L)
         }
     }
 
     fun stopAutoPreload() {
         autoScrollStepsLeft = 0
         autoScrollHandler.removeCallbacks(autoScrollRunnable)
-        webView?.evaluateJavascript("window.__batchPreloadActive = false;", null)
+        val isVisible = !isHidden
+        webView?.evaluateJavascript(
+            """
+            (function() {
+                window.__batchPreloadActive = false;
+                window.__batchTargetVideo = null;
+                window.__webTabVisible = $isVisible;
+                if ($isVisible) {
+                    var videos = document.querySelectorAll('video');
+                    var vh = window.innerHeight || document.documentElement.clientHeight;
+                    for (var i = 0; i < videos.length; i++) {
+                        var v = videos[i];
+                        var r = v.getBoundingClientRect();
+                        if (r.height > 150 && r.bottom > 150 && r.top < vh - 150) {
+                            v.muted = false;
+                            v.volume = 1.0;
+                            v.__unmuteBtnChecked = false;
+                            if (v.paused) v.play().catch(function() {});
+                            break;
+                        }
+                    }
+                }
+            })();
+            """.trimIndent(),
+            null
+        )
     }
 
     private fun advanceToNextReel(wv: WebView) {
@@ -414,20 +437,62 @@ class WebFragment : Fragment() {
             (function() {
                 window.__batchPreloadActive = true;
                 var vh = window.innerHeight || 640;
+                var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
+                vids.sort(function(a, b) {
+                    return a.getBoundingClientRect().top - b.getBoundingClientRect().top;
+                });
+
+                var currentIdx = -1;
+                for (var i = 0; i < vids.length; i++) {
+                    var r = vids[i].getBoundingClientRect();
+                    if (r.height > 120 && r.top >= -120 && r.top < vh * 0.6) {
+                        currentIdx = i;
+                        break;
+                    }
+                }
+
+                if (currentIdx >= 0 && currentIdx + 1 < vids.length) {
+                    var prevVid = vids[currentIdx];
+                    var nextVid = vids[currentIdx + 1];
+                    try { prevVid.pause(); } catch (e) {}
+                    nextVid.scrollIntoView({ behavior: 'auto', block: 'center' });
+                    window.__batchTargetVideo = nextVid;
+                    setTimeout(function() {
+                        if (!window.__webTabVisible) nextVid.muted = true;
+                        nextVid.play().catch(function() {});
+                    }, 250);
+                    return;
+                }
+
                 var scrolled = false;
                 var all = document.querySelectorAll('div, main, section');
-                for (var i = 0; i < all.length; i++) {
-                    var el = all[i];
-                    if (el.scrollHeight > el.clientHeight + 200 && el.clientHeight >= vh * 0.7) {
-                        el.scrollBy({ top: el.clientHeight, behavior: 'smooth' });
+                for (var j = 0; j < all.length; j++) {
+                    var el = all[j];
+                    var st = window.getComputedStyle(el);
+                    if ((st.overflowY === 'scroll' || st.overflowY === 'auto') &&
+                        el.scrollHeight > el.clientHeight + 200 &&
+                        el.clientHeight >= vh * 0.6) {
+                        el.scrollBy({ top: el.clientHeight, behavior: 'auto' });
                         scrolled = true;
                         break;
                     }
                 }
                 if (!scrolled) {
-                    window.scrollBy({ top: vh, behavior: 'smooth' });
+                    window.scrollBy({ top: vh, behavior: 'auto' });
                 }
-                document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true }));
+
+                setTimeout(function() {
+                    var updated = document.querySelectorAll('video');
+                    for (var k = 0; k < updated.length; k++) {
+                        var ur = updated[k].getBoundingClientRect();
+                        if (ur.height > 120 && ur.top >= -120 && ur.top < vh * 0.6) {
+                            window.__batchTargetVideo = updated[k];
+                            if (!window.__webTabVisible) updated[k].muted = true;
+                            updated[k].play().catch(function() {});
+                            break;
+                        }
+                    }
+                }, 400);
             })();
             """.trimIndent(),
             null
