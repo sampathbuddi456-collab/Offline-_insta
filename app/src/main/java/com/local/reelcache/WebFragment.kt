@@ -3,6 +3,8 @@ package com.local.reelcache
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -22,6 +24,59 @@ class WebFragment : Fragment() {
     private lateinit var progressBar: ProgressBar
     private var defaultUserAgent: String = ""
 
+    private val batchPollHandler = Handler(Looper.getMainLooper())
+    private var batchNudgeCount = 0
+
+    private val batchPollRunnable = object : Runnable {
+        override fun run() {
+            val wv = webView ?: return
+            if (ReelCacheManager.getBatchRemaining() <= 0 || batchNudgeCount >= 14) {
+                stopAutoPreload()
+                return
+            }
+            wv.onResume()
+            wv.resumeTimers()
+            // Advance 1 slot only if no new media URLs arrived in the past 2.8s (triggers Instagram's next 3-4 Reel fetch)
+            wv.evaluateJavascript(
+                """
+                (function() {
+                    window.__batchPreloadActive = true;
+                    var now = Date.now();
+                    if (!window.__lastMediaCaptureTime || (now - window.__lastMediaCaptureTime) > 2800) {
+                        var vh = window.innerHeight || 640;
+                        var advanced = false;
+                        var all = document.querySelectorAll('div, main, section');
+                        for (var i = 0; i < all.length; i++) {
+                            var el = all[i];
+                            var st = window.getComputedStyle(el);
+                            if ((st.overflowY === 'scroll' || st.overflowY === 'auto') &&
+                                el.scrollHeight > el.clientHeight + 200 &&
+                                el.clientHeight >= vh * 0.6) {
+                                el.scrollTop += el.clientHeight;
+                                advanced = true;
+                                break;
+                            }
+                        }
+                        if (!advanced) {
+                            window.scrollBy(0, vh);
+                        }
+                        window.__lastMediaCaptureTime = now;
+                    }
+                    if (!window.__webTabVisible) {
+                        var vids = document.querySelectorAll('video');
+                        for (var j = 0; j < vids.length; j++) {
+                            vids[j].muted = true;
+                        }
+                    }
+                })();
+                """.trimIndent(),
+                null
+            )
+            batchNudgeCount++
+            batchPollHandler.postDelayed(this, 3200L)
+        }
+    }
+
     private val passiveObserverScript = """
         (function() {
             if (window.__reelObserverInstalled) return;
@@ -35,6 +90,7 @@ class WebFragment : Fragment() {
             var lastPath = window.location.pathname;
             window.__webTabVisible = true;
             window.__batchPreloadActive = false;
+            window.__lastMediaCaptureTime = 0;
 
             function isMediaUrl(url) {
                 if (!url || typeof url !== 'string') return false;
@@ -51,6 +107,7 @@ class WebFragment : Fragment() {
                 var baseKey = clean.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
                 sentBaseKeys[baseKey] = true;
+                window.__lastMediaCaptureTime = Date.now();
                 try {
                     window.ReelBridge.onVideoUrl(clean);
                 } catch (e) {}
@@ -62,7 +119,6 @@ class WebFragment : Fragment() {
                 var baseKey = clean.split('?')[0];
                 if (sentBaseKeys[baseKey]) return;
 
-                // When 10+ is active, immediately capture Instagram's natural background prefetches
                 if (window.__batchPreloadActive) {
                     sendUrl(clean);
                     return;
@@ -400,30 +456,53 @@ class WebFragment : Fragment() {
 
     fun startAutoPreload10() {
         val wv = webView ?: return
+        batchPollHandler.removeCallbacks(batchPollRunnable)
+        batchNudgeCount = 0
+
         wv.onResume()
         wv.resumeTimers()
-        wv.evaluateJavascript("window.__batchPreloadActive = true;", null)
+        wv.evaluateJavascript(
+            "window.__batchPreloadActive = true; window.__lastMediaCaptureTime = Date.now();",
+            null
+        )
 
         val currentUrl = wv.url ?: ""
         if (!currentUrl.contains("/reels")) {
             wv.loadUrl("https://www.instagram.com/reels/")
+            batchPollHandler.postDelayed(batchPollRunnable, 3800L)
         } else {
-            // Trigger a gentle scrollBy(0, 1) to prompt Instagram's feed prefetch without snapping/pausing
-            wv.evaluateJavascript(
-                """
-                (function() {
-                    window.__batchPreloadActive = true;
-                    window.scrollBy(0, 1);
-                    setTimeout(function() { window.scrollBy(0, -1); }, 150);
-                })();
-                """.trimIndent(),
-                null
-            )
+            batchPollHandler.postDelayed(batchPollRunnable, 2800L)
         }
     }
 
     fun stopAutoPreload() {
-        webView?.evaluateJavascript("window.__batchPreloadActive = false;", null)
+        batchNudgeCount = 0
+        batchPollHandler.removeCallbacks(batchPollRunnable)
+        val isVisible = !isHidden
+        webView?.evaluateJavascript(
+            """
+            (function() {
+                window.__batchPreloadActive = false;
+                window.__webTabVisible = $isVisible;
+                if ($isVisible) {
+                    var videos = document.querySelectorAll('video');
+                    var vh = window.innerHeight || document.documentElement.clientHeight;
+                    for (var i = 0; i < videos.length; i++) {
+                        var v = videos[i];
+                        var r = v.getBoundingClientRect();
+                        if (r.height > 150 && r.bottom > 150 && r.top < vh - 150) {
+                            v.muted = false;
+                            v.volume = 1.0;
+                            v.__unmuteBtnChecked = false;
+                            if (v.paused) v.play().catch(function() {});
+                            break;
+                        }
+                    }
+                }
+            })();
+            """.trimIndent(),
+            null
+        )
     }
 
     fun canGoBack(): Boolean = webView?.canGoBack() == true
