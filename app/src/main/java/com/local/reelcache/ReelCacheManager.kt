@@ -33,13 +33,13 @@ object ReelCacheManager {
     private const val MAX_CACHE_BYTES = 1024L * 1024L * 1024L // 1 GB limit
     private const val MIN_VIDEO_BYTES = 200_000L
     private const val MIN_AUDIO_BYTES = 8_000L
-    private const val NORMAL_MAX_IN_FLIGHT = 4
-    private const val BATCH_MAX_IN_FLIGHT = 16
+    private const val NORMAL_MAX_IN_FLIGHT = 12
+    private const val BATCH_MAX_IN_FLIGHT = 24
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val inFlight = ConcurrentHashMap<String, Boolean>()
-    private val downloadSemaphore = Semaphore(4)
+    private val downloadSemaphore = Semaphore(6)
     private val muxLock = Any()
 
     private val batchRemaining = AtomicInteger(0)
@@ -112,7 +112,7 @@ object ReelCacheManager {
         val appContext = context.applicationContext
         scope.launch {
             try {
-                delay(200)
+                delay(150)
                 downloadSemaphore.withPermit {
                     val tempFile = File(getTempFolder(appContext), "$fileId.tmp")
                     val connection = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
@@ -190,7 +190,7 @@ object ReelCacheManager {
                 }
                 pendingVideos[fileId] = PendingTrack(fileId, tempFile, info.durationMs)
                 scope.launch {
-                    delay(12000)
+                    delay(25000)
                     val stillWaiting = pendingVideos.remove(fileId)
                     if (stillWaiting != null && stillWaiting.file.exists()) {
                         saveOrUpgradeUniqueReel(context, stillWaiting.file, finalTarget, info.durationMs, hasAudio = false)
@@ -225,12 +225,12 @@ object ReelCacheManager {
         audioDurationMs: Long
     ): Boolean {
         if (audioDurationMs <= 0L) return false
-        val recentCutoff = System.currentTimeMillis() - 10 * 60 * 1000L
+        val recentCutoff = System.currentTimeMillis() - 15 * 60 * 1000L
         for (existing in getCachedReels(context)) {
             if (existing.lastModified() < recentCutoff) continue
             val existingInfo = inspectMedia(existing) ?: continue
             if (existingInfo.hasVideo && !existingInfo.hasAudio &&
-                abs(existingInfo.durationMs - audioDurationMs) <= 1200L
+                abs(existingInfo.durationMs - audioDurationMs) <= 2500L
             ) {
                 val muxedOut = File(getTempFolder(context), "${existing.nameWithoutExtension}.retro.mp4")
                 if (muxTracks(existing, audioFile, muxedOut)) {
@@ -253,13 +253,13 @@ object ReelCacheManager {
     ) {
         synchronized(muxLock) {
             if (!candidateFile.exists()) return
-            val recentCutoff = System.currentTimeMillis() - 10 * 60 * 1000L
+            val recentCutoff = System.currentTimeMillis() - 15 * 60 * 1000L
             val existingReels = getCachedReels(context)
 
             for (existing in existingReels) {
                 if (existing.lastModified() < recentCutoff) continue
                 val existingInfo = inspectMedia(existing) ?: continue
-                if (durationMs > 0L && abs(existingInfo.durationMs - durationMs) <= 500L) {
+                if (durationMs > 0L && abs(existingInfo.durationMs - durationMs) <= 800L) {
                     val audioUpgrade = hasAudio && !existingInfo.hasAudio
                     val sameAudioState = hasAudio == existingInfo.hasAudio
                     if (audioUpgrade || (sameAudioState && candidateFile.length() > existing.length())) {
@@ -313,11 +313,11 @@ object ReelCacheManager {
     ): PendingTrack? {
         if (targetDurationMs <= 0L) return null
         return pool.values.minByOrNull { abs(it.durationMs - targetDurationMs) }
-            ?.takeIf { abs(it.durationMs - targetDurationMs) <= 1200L }
+            ?.takeIf { abs(it.durationMs - targetDurationMs) <= 2500L }
     }
 
     private fun cleanupStalePending() {
-        val cutoff = System.currentTimeMillis() - 45_000L
+        val cutoff = System.currentTimeMillis() - 60_000L
         pendingVideos.values.filter { it.timestamp < cutoff }.forEach {
             pendingVideos.remove(it.id)
             it.file.delete()
