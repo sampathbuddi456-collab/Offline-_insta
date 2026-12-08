@@ -75,7 +75,8 @@ class CacheFragment : Fragment() {
                         }
                     }
                     if (remaining == 0) {
-                        Toast.makeText(context, "10+ Reels cached! Tap Refresh to view all.", Toast.LENGTH_SHORT).show()
+                        findWebFragment()?.stopAutoPreload()
+                        Toast.makeText(context, "10 Reels cached! Tap Refresh to view all.", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -83,15 +84,17 @@ class CacheFragment : Fragment() {
 
         preloadTenButton.setOnClickListener {
             val ctx = context ?: return@setOnClickListener
-            val webFragment = parentFragmentManager.fragments.filterIsInstance<WebFragment>().firstOrNull()
+            val webFragment = findWebFragment()
             if (ReelCacheManager.getBatchRemaining() > 0) {
                 ReelCacheManager.stopBatchPreload()
                 webFragment?.stopAutoPreload()
                 Toast.makeText(ctx, "Stopped 10+ preloading", Toast.LENGTH_SHORT).show()
-            } else {
+            } else if (webFragment != null) {
                 ReelCacheManager.startBatchPreload(10)
-                webFragment?.startAutoPreload10()
+                webFragment.startAutoPreload10()
                 Toast.makeText(ctx, "Loading 10 Reels ahead into cache...", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(ctx, "Open Instagram tab first, then tap 10+", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -122,6 +125,20 @@ class CacheFragment : Fragment() {
         })
 
         return view
+    }
+
+    private fun findWebFragment(): WebFragment? {
+        return parentFragmentManager.fragments.filterIsInstance<WebFragment>().firstOrNull()
+            ?: activity?.supportFragmentManager?.fragments?.filterIsInstance<WebFragment>()?.firstOrNull()
+    }
+
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (hidden) {
+            pausePlayback()
+        } else {
+            reloadAndPlay(showShuffleToast = false)
+        }
     }
 
     private fun updatePreloadButton(remaining: Int) {
