@@ -1,89 +1,90 @@
 package com.local.reelcache
 
+import android.graphics.Color
 import android.os.Bundle
+import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
-import com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+import androidx.fragment.app.Fragment
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webFragment: WebFragment
     private lateinit var cacheFragment: CacheFragment
-    private lateinit var toggleButton: ExtendedFloatingActionButton
-    private var showingCache = false
+    private lateinit var storiesFragment: StoriesFragment
+
+    private lateinit var tabInstagram: TextView
+    private lateinit var tabReels: TextView
+    private lateinit var tabStories: TextView
+
+    private var activeTabIndex = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        toggleButton = findViewById(R.id.btn_toggle_mode)
+        tabInstagram = findViewById(R.id.tab_instagram)
+        tabReels = findViewById(R.id.tab_reels)
+        tabStories = findViewById(R.id.tab_stories)
 
         if (savedInstanceState == null) {
             webFragment = WebFragment()
             cacheFragment = CacheFragment()
+            storiesFragment = StoriesFragment()
 
             supportFragmentManager.beginTransaction()
-                .add(R.id.fragment_container, cacheFragment, "CACHE")
+                .add(R.id.fragment_container, storiesFragment, "stories")
+                .hide(storiesFragment)
+                .add(R.id.fragment_container, cacheFragment, "reels")
                 .hide(cacheFragment)
-                .add(R.id.fragment_container, webFragment, "WEB")
+                .add(R.id.fragment_container, webFragment, "web")
                 .commit()
         } else {
-            webFragment = supportFragmentManager.findFragmentByTag("WEB") as WebFragment
-            cacheFragment = supportFragmentManager.findFragmentByTag("CACHE") as CacheFragment
-            showingCache = cacheFragment.isVisible
-            updateToggleAppearance()
+            webFragment = (supportFragmentManager.findFragmentByTag("web") as? WebFragment) ?: WebFragment()
+            cacheFragment = (supportFragmentManager.findFragmentByTag("reels") as? CacheFragment) ?: CacheFragment()
+            storiesFragment = (supportFragmentManager.findFragmentByTag("stories") as? StoriesFragment) ?: StoriesFragment()
         }
 
-        toggleButton.setOnClickListener {
-            if (showingCache) {
-                switchToInstagram()
-            } else {
-                switchToCache()
-            }
-        }
-
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+        tabInstagram.setOnClickListener { switchToTab(0) }
+        tabReels.setOnClickListener { switchToTab(1) }
+        tabStories.setOnClickListener { switchToTab(2) }
+        updateTabStyles(0)
+                onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                when {
-                    showingCache -> switchToInstagram()
-                    webFragment.isVisible && webFragment.canGoBack() -> webFragment.goBack()
-                    else -> {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
-                    }
+                if (activeTabIndex == 0 && webFragment.canGoBack()) {
+                    webFragment.goBack()
+                } else if (activeTabIndex != 0) {
+                    switchToTab(0)
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
                 }
             }
         })
     }
 
-    private fun switchToCache() {
-        showingCache = true
-        supportFragmentManager.beginTransaction()
-            .hide(webFragment)
-            .show(cacheFragment)
-            .commit()
-        cacheFragment.reloadAndPlay()
-        updateToggleAppearance()
-    }
+    private fun switchToTab(index: Int) {
+        if (activeTabIndex == index) return
+        activeTabIndex = index
 
-    private fun switchToInstagram() {
-        showingCache = false
-        cacheFragment.pausePlayback()
-        supportFragmentManager.beginTransaction()
-            .hide(cacheFragment)
-            .show(webFragment)
-            .commit()
-        updateToggleAppearance()
-    }
-
-    private fun updateToggleAppearance() {
-        if (showingCache) {
-            toggleButton.text = "Instagram"
-            toggleButton.icon = ContextCompat.getDrawable(this, android.R.drawable.ic_menu_compass)
-        } else {
-            toggleButton.text = "Cache"
-            toggleButton.icon = ContextCompat.getDrawable(this, android.R.drawable.ic_media_play)
+        val target: Fragment = when (index) {
+            1 -> cacheFragment
+            2 -> storiesFragment
+            else -> webFragment
         }
+
+        val tx = supportFragmentManager.beginTransaction()
+        if (target != webFragment) tx.hide(webFragment)
+        if (target != cacheFragment) tx.hide(cacheFragment)
+        if (target != storiesFragment) tx.hide(storiesFragment)
+        tx.show(target).commit()
+
+        updateTabStyles(index)
+    }
+
+    private fun updateTabStyles(selected: Int) {
+        tabInstagram.setTextColor(if (selected == 0) Color.parseColor("#FFFFFF") else Color.parseColor("#777777"))
+        tabReels.setTextColor(if (selected == 1) Color.parseColor("#4EA8DE") else Color.parseColor("#777777"))
+        tabStories.setTextColor(if (selected == 2) Color.parseColor("#FF9F1C") else Color.parseColor("#777777"))
     }
 }
