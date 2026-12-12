@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -23,6 +24,7 @@ class WebFragment : Fragment() {
     private var webView: WebView? = null
     private lateinit var progressBar: ProgressBar
     private var defaultUserAgent: String = ""
+    private var initialFeedSyncStarted = false
 
     private val batchPollHandler = Handler(Looper.getMainLooper())
     private var batchNudgeCount = 0
@@ -30,17 +32,17 @@ class WebFragment : Fragment() {
     private val batchPollRunnable = object : Runnable {
         override fun run() {
             val wv = webView ?: return
-            if (ReelCacheManager.getBatchRemaining() <= 0 || batchNudgeCount >= 50) {
+            if (ReelCacheManager.getBatchRemaining() <= 0 || batchNudgeCount >= 45) {
                 stopAutoPreload()
                 return
             }
             wv.onResume()
             wv.resumeTimers()
-            // Advance 1 slot whenever no new media URLs arrived in the past 2.5s
             wv.evaluateJavascript(
                 """
                 (function() {
                     window.__batchPreloadActive = true;
+                    if (window.__scanFeedScripts) window.__scanFeedScripts();
                     var now = Date.now();
                     if (!window.__lastMediaCaptureTime || (now - window.__lastMediaCaptureTime) > 2500) {
                         var vh = Math.max(window.innerHeight || 0, 640);
@@ -90,20 +92,28 @@ class WebFragment : Fragment() {
             if (window.__reelObserverInstalled) return;
             window.__reelObserverInstalled = true;
 
-            var sentBaseKeys = {};
-            var candidateUrls = [];
+            var sentFeedBaseKeys = {};
+            var seenBaseKeys = {};
+            var recentResourceChunks = [];
             var activeVideo = null;
             var activeStartTime = 0;
-            var currentUnlocked = false;
             var lastPath = window.location.pathname;
             window.__webTabVisible = true;
             window.__batchPreloadActive = false;
             window.__lastMediaCaptureTime = 0;
+            window.__userInteracted = false;
 
             window.__resetCapturedHistory = function() {
-                sentBaseKeys = {};
-                candidateUrls = [];
+                sentFeedBaseKeys = {};
             };
+
+            function normalizeUrl(url) {
+                if (!url || typeof url !== 'string') return '';
+                return url
+                    .replace(/\\u0026/g, '&')
+                    .replace(/\\\//g, '/')
+                    .replace(/&amp;/g, '&');
+            }
 
             function isMediaUrl(url) {
                 if (!url || typeof url !== 'string') return false;
@@ -114,68 +124,77 @@ class WebFragment : Fragment() {
                        (url.indexOf('fbcdn') !== -1 && url.indexOf('video') !== -1);
             }
 
-            function sendUrl(url) {
-                if (!isMediaUrl(url)) return;
-                var clean = url.replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+            // Queue any feed Reel/video URL discovered in JSON or embedded page scripts without needing playback
+            function queueUnseenFeedUrl(rawUrl) {
+                var clean = normalizeUrl(rawUrl);
+                if (!isMediaUrl(clean)) return;
                 var baseKey = clean.split('?')[0];
-                if (sentBaseKeys[baseKey]) return;
-                sentBaseKeys[baseKey] = true;
+                if (seenBaseKeys[baseKey] || sentFeedBaseKeys[baseKey]) return;
+                sentFeedBaseKeys[baseKey] = true;
                 window.__lastMediaCaptureTime = Date.now();
                 try {
                     window.ReelBridge.onVideoUrl(clean);
                 } catch (e) {}
             }
 
-            function recordCandidate(url) {
-                if (!isMediaUrl(url)) return;
-                var clean = url.replace(/\\u0026/g, '&').replace(/\\\//g, '/');
+            function markUrlAsSeen(rawUrl) {
+                var clean = normalizeUrl(rawUrl);
+                if (!isMediaUrl(clean)) return;
                 var baseKey = clean.split('?')[0];
-                if (sentBaseKeys[baseKey]) return;
-
-                if (window.__batchPreloadActive) {
-                    sendUrl(clean);
-                    return;
-                }
-
-                var now = Date.now();
-                if (currentUnlocked && (now - activeStartTime) <= 8000) {
-                    sendUrl(clean);
-                    return;
-                }
-
-                for (var i = 0; i < candidateUrls.length; i++) {
-                    if (candidateUrls[i].baseKey === baseKey) {
-                        candidateUrls[i].url = clean;
-                        candidateUrls[i].time = now;
-                        return;
-                    }
-                }
-                candidateUrls.push({ baseKey: baseKey, url: clean, time: now });
-                if (candidateUrls.length > 60) {
-                    candidateUrls.shift();
-                }
+                if (seenBaseKeys[baseKey]) return;
+                seenBaseKeys[baseKey] = true;
+                try {
+                    window.ReelBridge.onSeenVideoUrl(clean);
+                } catch (e) {}
             }
 
-            function extractUrlsFromJsonText(text) {
+            function extractUrlsFromText(text) {
                 if (!text || typeof text !== 'string') return;
                 if (text.indexOf('cdninstagram') === -1 && text.indexOf('fbcdn') === -1) return;
                 var matches = text.match(/https?:\\\/\\\/[^"'\s<>]+\.mp4[^"'\s<>]*|https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/g);
                 if (!matches) return;
                 for (var i = 0; i < matches.length; i++) {
-                    recordCandidate(matches[i]);
+                    queueUnseenFeedUrl(matches[i]);
                 }
             }
 
+            // Scan Instagram's SSR <script type="application/json"> tags for initial Home & Reels feed videos
+            window.__scanFeedScripts = function() {
+                try {
+                    var scripts = document.querySelectorAll('script[type="application/json"], script:not([src])');
+                    for (var i = 0; i < scripts.length; i++) {
+                        var s = scripts[i];
+                        if (s.__reelScanned) continue;
+                        var content = s.textContent || '';
+                        if (content.length > 200 && (content.indexOf('.mp4') !== -1 || content.indexOf('video_versions') !== -1)) {
+                            s.__reelScanned = true;
+                            extractUrlsFromText(content);
+                        }
+                    }
+                } catch (e) {}
+            };
+
+            window.__scanFeedScripts();
+
+            // Watch for newly injected feed script payloads
+            try {
+                var domObserver = new MutationObserver(function() {
+                    window.__scanFeedScripts();
+                });
+                if (document.documentElement) {
+                    domObserver.observe(document.documentElement, { childList: true, subtree: true });
+                }
+            } catch (e) {}
+
+            // Intercept fetch() API responses from Home timeline & Reels feed
             if (window.fetch) {
                 var origFetch = window.fetch;
                 window.fetch = function() {
-                    var reqUrl = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url);
-                    if (reqUrl) recordCandidate(reqUrl);
                     return origFetch.apply(this, arguments).then(function(response) {
                         try {
                             var ct = response.headers && response.headers.get('content-type');
                             if (ct && (ct.indexOf('json') !== -1 || ct.indexOf('text') !== -1)) {
-                                response.clone().text().then(extractUrlsFromJsonText).catch(function() {});
+                                response.clone().text().then(extractUrlsFromText).catch(function() {});
                             }
                         } catch (e) {}
                         return response;
@@ -183,19 +202,14 @@ class WebFragment : Fragment() {
                 };
             }
 
+            // Intercept XMLHttpRequest API responses
             if (window.XMLHttpRequest) {
-                var origOpen = XMLHttpRequest.prototype.open;
                 var origSend = XMLHttpRequest.prototype.send;
-                XMLHttpRequest.prototype.open = function(method, url) {
-                    this.__reqUrl = url;
-                    return origOpen.apply(this, arguments);
-                };
                 XMLHttpRequest.prototype.send = function() {
-                    if (this.__reqUrl) recordCandidate(this.__reqUrl);
                     this.addEventListener('load', function() {
                         try {
                             if (typeof this.responseText === 'string') {
-                                extractUrlsFromJsonText(this.responseText);
+                                extractUrlsFromText(this.responseText);
                             }
                         } catch (e) {}
                     });
@@ -203,11 +217,26 @@ class WebFragment : Fragment() {
                 };
             }
 
+            function recordResourceChunk(url) {
+                var clean = normalizeUrl(url);
+                if (!isMediaUrl(clean)) return;
+                var baseKey = clean.split('?')[0];
+                var now = Date.now();
+                recentResourceChunks.push({ baseKey: baseKey, url: clean, time: now });
+                if (recentResourceChunks.length > 80) {
+                    recentResourceChunks.shift();
+                }
+                // Also capture media streams loaded in background when user hasn't watched them
+                if (!window.__userInteracted || !window.__webTabVisible) {
+                    queueUnseenFeedUrl(clean);
+                }
+            }
+
             function drainResourceEntries() {
                 try {
                     var entries = performance.getEntriesByType('resource');
                     for (var i = 0; i < entries.length; i++) {
-                        recordCandidate(entries[i].name);
+                        recordResourceChunk(entries[i].name);
                     }
                     if (entries.length > 60 && performance.clearResourceTimings) {
                         performance.clearResourceTimings();
@@ -220,7 +249,7 @@ class WebFragment : Fragment() {
                     var observer = new PerformanceObserver(function(list) {
                         var entries = list.getEntries();
                         for (var i = 0; i < entries.length; i++) {
-                            recordCandidate(entries[i].name);
+                            recordResourceChunk(entries[i].name);
                         }
                         if (performance.clearResourceTimings) {
                             performance.clearResourceTimings();
@@ -309,20 +338,13 @@ class WebFragment : Fragment() {
             setInterval(function() {
                 if (window.location.pathname !== lastPath) {
                     lastPath = window.location.pathname;
-                    if (!window.__batchPreloadActive) {
-                        candidateUrls = [];
-                    }
                     activeVideo = null;
-                    currentUnlocked = false;
                 }
 
+                window.__scanFeedScripts();
                 drainResourceEntries();
 
-                if (window.__batchPreloadActive) {
-                    while (candidateUrls.length > 0) {
-                        sendUrl(candidateUrls.shift().url);
-                    }
-                }
+                if (!window.__webTabVisible) return;
 
                 var visibleVideo = findForegroundPlayingVideo();
                 if (!visibleVideo) return;
@@ -330,40 +352,34 @@ class WebFragment : Fragment() {
                 if (visibleVideo !== activeVideo) {
                     activeVideo = visibleVideo;
                     activeStartTime = Date.now();
-                    currentUnlocked = false;
                     visibleVideo.__unmuteBtnChecked = false;
                 }
 
                 ensureUnmutedIfForeground(visibleVideo);
 
-                if (!currentUnlocked && visibleVideo.currentTime >= 1.2) {
-                    currentUnlocked = true;
-
+                // Only mark a Reel as "seen" if the user actively touched/scrolled the feed and watched 2.5s+
+                if (window.__userInteracted && visibleVideo.currentTime >= 2.5) {
                     var directSrc = visibleVideo.currentSrc || visibleVideo.src || '';
                     if (directSrc.indexOf('http') === 0) {
-                        sendUrl(directSrc);
+                        markUrlAsSeen(directSrc);
                     }
 
-                    var cutoff = activeStartTime - 7000;
-                    var recent = [];
-                    for (var i = 0; i < candidateUrls.length; i++) {
-                        if (candidateUrls[i].time >= cutoff) {
-                            recent.push(candidateUrls[i]);
+                    var now = Date.now();
+                    var windowStart = Math.max(activeStartTime - 1500, now - 3500);
+                    for (var i = recentResourceChunks.length - 1; i >= 0; i--) {
+                        var item = recentResourceChunks[i];
+                        if (item.time >= windowStart) {
+                            markUrlAsSeen(item.url);
+                        } else {
+                            break;
                         }
                     }
-                    if (recent.length > 10) {
-                        recent = recent.slice(recent.length - 10);
-                    }
-                    for (var j = 0; j < recent.length; j++) {
-                        sendUrl(recent[j].url);
-                    }
-                    candidateUrls = [];
                 }
-            }, 300);
+            }, 350);
         })();
     """.trimIndent()
 
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -374,6 +390,14 @@ class WebFragment : Fragment() {
         webView = view.findViewById(R.id.instagram_webview)
 
         webView?.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+
+        // Track genuine user touch/scroll so initial auto-playing items aren't deleted before user interacts
+        webView?.setOnTouchListener { _, event ->
+            if (event.action == MotionEvent.ACTION_DOWN) {
+                webView?.evaluateJavascript("window.__userInteracted = true;", null)
+            }
+            false
+        }
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -418,10 +442,17 @@ class WebFragment : Fragment() {
                 val isVisible = !isHidden
                 view?.evaluateJavascript(passiveObserverScript, null)
                 view?.evaluateJavascript(
-                    "window.__batchPreloadActive = $isBatch; window.__webTabVisible = $isVisible;",
+                    "window.__batchPreloadActive = $isBatch; window.__webTabVisible = $isVisible; if (window.__scanFeedScripts) window.__scanFeedScripts();",
                     null
                 )
                 CookieManager.getInstance().flush()
+
+                // Automatically capture the user's feed on app launch without needing to watch any Reel
+                val current = url ?: ""
+                if (!initialFeedSyncStarted && current.contains("instagram.com") && !current.contains("/accounts/login")) {
+                    initialFeedSyncStarted = true
+                    autoScrollFeedSilently()
+                }
             }
 
             override fun shouldOverrideUrlLoading(
@@ -438,6 +469,29 @@ class WebFragment : Fragment() {
         }
 
         return view
+    }
+
+    private fun autoScrollFeedSilently() {
+        val wv = webView ?: return
+        // Trigger one quiet background feed pagination 3.5s after Home loads to fetch additional feed Reels
+        batchPollHandler.postDelayed({
+            if (isAdded && webView != null) {
+                wv.evaluateJavascript(
+                    """
+                    (function() {
+                        if (window.__scanFeedScripts) window.__scanFeedScripts();
+                        if (!window.__userInteracted) {
+                            window.scrollBy(0, 900);
+                            setTimeout(function() {
+                                if (!window.__userInteracted) window.scrollTo(0, 0);
+                            }, 800);
+                        }
+                    })();
+                    """.trimIndent(),
+                    null
+                )
+            }
+        }, 3500L)
     }
 
     override fun onHiddenChanged(hidden: Boolean) {
@@ -482,16 +536,16 @@ class WebFragment : Fragment() {
         wv.onResume()
         wv.resumeTimers()
         wv.evaluateJavascript(
-            "window.__batchPreloadActive = true; window.__lastMediaCaptureTime = Date.now();",
+            "window.__batchPreloadActive = true; window.__lastMediaCaptureTime = Date.now(); if (window.__scanFeedScripts) window.__scanFeedScripts();",
             null
         )
 
         val currentUrl = wv.url ?: ""
         if (!currentUrl.contains("/reels")) {
             wv.loadUrl("https://www.instagram.com/reels/")
-            batchPollHandler.postDelayed(batchPollRunnable, 3500L)
+            batchPollHandler.postDelayed(batchPollRunnable, 3200L)
         } else {
-            batchPollHandler.postDelayed(batchPollRunnable, 2200L)
+            batchPollHandler.postDelayed(batchPollRunnable, 1800L)
         }
     }
 
@@ -545,5 +599,12 @@ class WebFragment : Fragment() {
             val ctx = context ?: return
             ReelCacheManager.enqueueDownload(ctx, url, defaultUserAgent)
         }
+
+        @JavascriptInterface
+        fun onSeenVideoUrl(url: String) {
+            val ctx = context ?: return
+            ReelCacheManager.markAsSeenAndDelete(ctx, url)
+        }
     }
 }
+   
