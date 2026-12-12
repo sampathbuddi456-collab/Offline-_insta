@@ -95,7 +95,6 @@ object ReelCacheManager {
             batchRemaining.set(updated)
             notifyBatchProgress(newReelSaved = true)
         } else {
-            // Also notify Cache UI when feed Reels save automatically on launch
             mainHandler.post {
                 onBatchProgressListener?.invoke(0, true)
             }
@@ -588,6 +587,11 @@ object ReelCacheManager {
         getTempFolder(context).listFiles()?.forEach { it.delete() }
         recentCapturedUrls.clear()
         retryCounts.clear()
+        seenIdsMemory.clear()
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_SEEN_IDS)
+            .apply()
     }
 
     private fun enforceStorageLimit(context: Context) {
@@ -626,4 +630,4 @@ object ReelCacheManager {
         val digest = MessageDigest.getInstance("SHA-256").digest(pathPart.toByteArray())
         return digest.take(12).joinToString("") { "%02x".format(it) }
     }
-}  
+}
