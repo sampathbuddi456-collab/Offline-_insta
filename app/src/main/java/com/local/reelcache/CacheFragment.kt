@@ -72,6 +72,12 @@ class CacheFragment : Fragment() {
             }
         }
 
+        ReelCacheManager.onStoryTrayUsersListener = { users ->
+            if (isAdded && context != null) {
+                showUserPickerDialog(users)
+            }
+        }
+
         ReelCacheManager.onBatchProgressListener = { remaining, newItemSaved ->
             if (isAdded) {
                 updatePreloadButton(remaining)
@@ -93,7 +99,14 @@ class CacheFragment : Fragment() {
         }
 
         view.findViewById<Button>(R.id.btn_stories).setOnClickListener {
-            showAnonymousStoryDialog()
+            val ctx = context ?: return@setOnClickListener
+            val webFragment = findWebFragment()
+            if (webFragment == null) {
+                Toast.makeText(ctx, "Open Instagram tab first", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(ctx, "Loading Story Tray users...", Toast.LENGTH_SHORT).show()
+                webFragment.loadStoryTrayUsers()
+            }
         }
 
         preloadTenButton.setOnClickListener {
@@ -141,30 +154,53 @@ class CacheFragment : Fragment() {
         return view
     }
 
-    private fun showAnonymousStoryDialog() {
+    private fun showUserPickerDialog(users: List<ReelCacheManager.StoryUser>) {
         val ctx = context ?: return
-        val webFragment = findWebFragment()
-        if (webFragment == null) {
-            Toast.makeText(ctx, "Open Instagram tab first", Toast.LENGTH_SHORT).show()
+        val webFragment = findWebFragment() ?: return
+
+        if (users.isEmpty()) {
+            showManualUsernameDialog()
             return
         }
 
+        val labels = users.map { u ->
+            val badge = if (u.hasUnseen) "● " else ""
+            val namePart = if (u.fullName.isNotEmpty()) " (${u.fullName})" else ""
+            "$badge@${u.username}$namePart"
+        }.toTypedArray()
+
+        AlertDialog.Builder(ctx)
+            .setTitle("Select User to Fetch Stories (${users.size})")
+            .setItems(labels) { _, which ->
+                val selected = users[which]
+                webFragment.fetchStoriesAnonymously(selected.username, selected.userId)
+            }
+            .setNeutralButton("Enter @username...") { _, _ ->
+                showManualUsernameDialog()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showManualUsernameDialog() {
+        val ctx = context ?: return
+        val webFragment = findWebFragment() ?: return
+
         val input = EditText(ctx).apply {
-            hint = "Enter @username (or leave blank for Home tray)"
+            hint = "Enter @username"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             setPadding(48, 32, 48, 32)
         }
 
         AlertDialog.Builder(ctx)
-            .setTitle("Anonymous Story Downloader")
-            .setMessage("Fetch stories directly without opening them or appearing in their Seen list:")
+            .setTitle("Fetch User Stories")
+            .setMessage("Enter any public or followed username to download their active stories without getting seen:")
             .setView(input)
-            .setPositiveButton("Fetch User") { _, _ ->
+            .setPositiveButton("Fetch Stories") { _, _ ->
                 val user = input.text.toString().trim()
-                webFragment.fetchStoriesAnonymously(user)
-            }
-            .setNeutralButton("All Tray Stories") { _, _ ->
-                webFragment.fetchStoriesAnonymously("")
+                if (user.isNotEmpty()) {
+                    webFragment.fetchStoriesAnonymously(user, "")
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -251,7 +287,6 @@ class CacheFragment : Fragment() {
 
         val currentHolder = recyclerView.findViewHolderForAdapterPosition(position) as? ReelViewHolder ?: return
 
-        // Photo Story (.jpg): show static image without ExoPlayer
         if (file.name.endsWith(".jpg")) {
             pausePlayback()
             currentPosition = position
@@ -263,7 +298,6 @@ class CacheFragment : Fragment() {
             return
         }
 
-        // Video Story or Reel (.mp4)
         currentHolder.storyImageView.visibility = View.GONE
         currentHolder.playerView.visibility = View.VISIBLE
 
@@ -362,6 +396,7 @@ class CacheFragment : Fragment() {
     override fun onDestroyView() {
         ReelCacheManager.onBatchProgressListener = null
         ReelCacheManager.onStoryStatusListener = null
+        ReelCacheManager.onStoryTrayUsersListener = null
         releasePlayer()
         super.onDestroyView()
     }
