@@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.json.JSONArray
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -34,6 +35,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 object ReelCacheManager {
+
+    data class StoryUser(
+        val userId: String,
+        val username: String,
+        val fullName: String,
+        val hasUnseen: Boolean
+    )
 
     private const val PREFS_NAME = "reel_cache_prefs"
     private const val KEY_SEEN_IDS = "seen_reel_ids"
@@ -56,6 +64,7 @@ object ReelCacheManager {
     var onBatchProgressListener: ((remaining: Int, newReelSaved: Boolean) -> Unit)? = null
     var onSilentReelRetryListener: (() -> Unit)? = null
     var onStoryStatusListener: ((message: String) -> Unit)? = null
+    var onStoryTrayUsersListener: ((users: List<StoryUser>) -> Unit)? = null
 
     private data class CaptureRecord(
         val url: String,
@@ -98,6 +107,27 @@ object ReelCacheManager {
     fun notifyStoryStatus(message: String) {
         mainHandler.post {
             onStoryStatusListener?.invoke(message)
+        }
+    }
+
+    fun notifyStoryTrayUsers(jsonArrayString: String) {
+        val parsed = mutableListOf<StoryUser>()
+        try {
+            val arr = JSONArray(jsonArrayString)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                val username = obj.optString("username", "").trim()
+                val fullName = obj.optString("fullName", "").trim()
+                val hasUnseen = obj.optBoolean("hasUnseen", true)
+                if (id.isNotEmpty() && username.isNotEmpty()) {
+                    parsed.add(StoryUser(id, username, fullName, hasUnseen))
+                }
+            }
+        } catch (_: Exception) {
+        }
+        mainHandler.post {
+            onStoryTrayUsersListener?.invoke(parsed)
         }
     }
 
@@ -225,7 +255,6 @@ object ReelCacheManager {
                                 tempFile.delete()
                             }
                         } else {
-                            // Video story from Instagram API is already progressive MP4 with audio
                             val info = inspectMedia(tempFile)
                             if (info != null && info.hasVideo && tempFile.length() > MIN_IMAGE_BYTES) {
                                 if (targetFile.exists()) targetFile.delete()
@@ -672,7 +701,6 @@ object ReelCacheManager {
                 triggerRetryForSilentTrack(context, id)
             }
         }
-        // Sort newest items first (Stories fetched most recently appear right at the top)
         return validItems.sortedByDescending { it.lastModified() }
     }
 
