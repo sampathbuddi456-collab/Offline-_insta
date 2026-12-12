@@ -158,7 +158,8 @@ class WebFragment : Fragment() {
                 var headers = {
                     'x-ig-app-id': '936619743392459',
                     'x-csrftoken': getCsrfToken(),
-                    'x-requested-with': 'XMLHttpRequest'
+                    'x-requested-with': 'XMLHttpRequest',
+                    'accept': '*/*'
                 };
 
                 function processStoryItems(items, ownerName) {
@@ -184,11 +185,29 @@ class WebFragment : Fragment() {
                     return count;
                 }
 
+                function extractAllReelContainers(json) {
+                    var list = [];
+                    if (!json) return list;
+                    if (Array.isArray(json.reels_media)) {
+                        list = list.concat(json.reels_media);
+                    }
+                    if (json.reels && typeof json.reels === 'object') {
+                        var keys = Object.keys(json.reels);
+                        for (var i = 0; i < keys.length; i++) {
+                            if (json.reels[keys[i]]) list.push(json.reels[keys[i]]);
+                        }
+                    }
+                    if (json.data && json.data.xdt_api__v1__feed__reels_media && Array.isArray(json.data.xdt_api__v1__feed__reels_media.reels_media)) {
+                        list = list.concat(json.data.xdt_api__v1__feed__reels_media.reels_media);
+                    }
+                    return list;
+                }
+
                 try {
                     var cleanUser = (targetUsername || '').replace(/^@+/, '').trim();
                     if (cleanUser.length > 0) {
                         window.ReelBridge.onStoryStatus('Looking up @' + cleanUser + '...');
-                        var profRes = await fetch('/api/v1/users/web_profile_info/?username=' + encodeURIComponent(cleanUser), {
+                        var profRes = await fetch('https://www.instagram.com/api/v1/users/web_profile_info/?username=' + encodeURIComponent(cleanUser), {
                             headers: headers,
                             credentials: 'include'
                         });
@@ -202,15 +221,16 @@ class WebFragment : Fragment() {
                             window.ReelBridge.onStoryStatus('User @' + cleanUser + ' not found or private');
                             return;
                         }
-                        var mediaRes = await fetch('/api/v1/feed/reels_media/?reel_ids=' + encodeURIComponent(userId), {
+                        var mediaRes = await fetch('https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=' + encodeURIComponent(userId), {
                             headers: headers,
                             credentials: 'include'
                         });
                         var mediaJson = await mediaRes.json();
-                        var reelsMap = mediaJson && mediaJson.reels;
-                        var reelObj = reelsMap ? (reelsMap[userId] || reelsMap[Object.keys(reelsMap)[0]]) : null;
-                        var items = (reelObj && reelObj.items) ? reelObj.items : [];
-                        var saved = processStoryItems(items, cleanUser);
+                        var containers = extractAllReelContainers(mediaJson);
+                        var saved = 0;
+                        for (var c = 0; c < containers.length; c++) {
+                            saved += processStoryItems(containers[c].items, cleanUser);
+                        }
                         if (saved > 0) {
                             window.ReelBridge.onStoryStatus('Downloading ' + saved + ' stories from @' + cleanUser + ' silently');
                         } else {
@@ -218,44 +238,46 @@ class WebFragment : Fragment() {
                         }
                     } else {
                         window.ReelBridge.onStoryStatus('Fetching Home tray stories silently...');
-                        var trayRes = await fetch('/api/v1/feed/reels_tray/', {
+                        var trayRes = await fetch('https://www.instagram.com/api/v1/feed/reels_tray/', {
                             headers: headers,
                             credentials: 'include'
                         });
                         var trayJson = await trayRes.json();
                         var trayList = (trayJson && trayJson.tray) ? trayJson.tray : [];
                         var reelIds = [];
-                        for (var t = 0; t < trayList.length && reelIds.length < 12; t++) {
-                            if (trayList[t] && trayList[t].id) {
-                                reelIds.push(trayList[t].id);
+                        for (var t = 0; t < trayList.length && reelIds.length < 15; t++) {
+                            var item = trayList[t];
+                            if (!item) continue;
+                            var rawId = item.id != null ? String(item.id) : (item.user && item.user.pk != null ? String(item.user.pk) : '');
+                            if (rawId && rawId.indexOf('highlight:') !== 0 && reelIds.indexOf(rawId) === -1) {
+                                reelIds.push(rawId);
                             }
                         }
                         if (reelIds.length === 0) {
-                            window.ReelBridge.onStoryStatus('No stories found in tray');
+                            window.ReelBridge.onStoryStatus('No unseen stories in tray (open Home tab if not logged in)');
                             return;
                         }
                         var batchQuery = reelIds.map(function(id) { return 'reel_ids=' + encodeURIComponent(id); }).join('&');
-                        var batchRes = await fetch('/api/v1/feed/reels_media/?' + batchQuery, {
+                        var batchRes = await fetch('https://www.instagram.com/api/v1/feed/reels_media/?' + batchQuery, {
                             headers: headers,
                             credentials: 'include'
                         });
                         var batchJson = await batchRes.json();
-                        var batchReels = (batchJson && batchJson.reels) ? batchJson.reels : {};
+                        var batchContainers = extractAllReelContainers(batchJson);
                         var totalSaved = 0;
-                        var keys = Object.keys(batchReels);
-                        for (var k = 0; k < keys.length; k++) {
-                            var entry = batchReels[keys[k]];
+                        for (var k = 0; k < batchContainers.length; k++) {
+                            var entry = batchContainers[k];
                             var uName = (entry && entry.user && entry.user.username) ? entry.user.username : 'story';
                             totalSaved += processStoryItems(entry ? entry.items : [], uName);
                         }
                         if (totalSaved > 0) {
                             window.ReelBridge.onStoryStatus('Downloading ' + totalSaved + ' tray stories silently');
                         } else {
-                            window.ReelBridge.onStoryStatus('No active tray stories found');
+                            window.ReelBridge.onStoryStatus('Tray found ' + reelIds.length + ' users, but no downloadable media returned');
                         }
                     }
                 } catch (err) {
-                    window.ReelBridge.onStoryStatus('Story fetch error: please make sure you are logged in');
+                    window.ReelBridge.onStoryStatus('Story fetch error: open Instagram tab and verify login');
                 }
             };
 
@@ -762,4 +784,3 @@ class WebFragment : Fragment() {
         }
     }
 }
-                        
