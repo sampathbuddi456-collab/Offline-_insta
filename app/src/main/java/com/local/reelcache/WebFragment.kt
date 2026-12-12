@@ -88,7 +88,7 @@ class WebFragment : Fragment() {
                         }
                         window.__lastMediaCaptureTime = now;
                     }
-                    if (!window.__webTabVisible) {
+                                        if (!window.__webTabVisible) {
                         var allVids = document.querySelectorAll('video');
                         for (var k = 0; k < allVids.length; k++) {
                             allVids[k].muted = true;
@@ -110,6 +110,7 @@ class WebFragment : Fragment() {
 
             var sentFeedBaseKeys = {};
             var seenBaseKeys = {};
+            var sentStoryBaseKeys = {};
             var activeVideo = null;
             var lastPath = window.location.pathname;
             window.__webTabVisible = true;
@@ -117,6 +118,7 @@ class WebFragment : Fragment() {
             window.__lastMediaCaptureTime = 0;
             window.__userInteracted = false;
             window.__trayItemsByUser = {};
+            window.__ghostStoryOwner = '';
 
             window.__resetCapturedHistory = function() {
                 sentFeedBaseKeys = {};
@@ -139,7 +141,6 @@ class WebFragment : Fragment() {
                        (url.indexOf('fbcdn') !== -1 && url.indexOf('video') !== -1);
             }
 
-            // ONLY block actual Seen receipts so Ghost Mode can still load & play stories
             function isStorySeenRequest(url, bodyText) {
                 var u = (url || '').toLowerCase();
                 var b = (bodyText || '').toLowerCase();
@@ -164,7 +165,20 @@ class WebFragment : Fragment() {
                 };
             }
 
-            function processStoryItems(items, ownerName) {
+            function emitStoryMedia(url, isImage, owner) {
+                var clean = normalizeUrl(url);
+                if (!clean || clean.indexOf('http') !== 0) return false;
+                var baseKey = clean.split('?')[0];
+                if (sentStoryBaseKeys[baseKey]) return false;
+                sentStoryBaseKeys[baseKey] = true;
+                try {
+                    window.ReelBridge.onStoryMediaUrl(clean, isImage, owner || 'story');
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            }
+                        function processStoryItems(items, ownerName) {
                 var count = 0;
                 if (!items || !items.length) return 0;
                 for (var i = 0; i < items.length; i++) {
@@ -172,23 +186,14 @@ class WebFragment : Fragment() {
                     if (!item) continue;
                     var user = (item.user && item.user.username) ? item.user.username : (ownerName || 'story');
                     if (item.video_versions && item.video_versions.length > 0) {
-                        var vUrl = normalizeUrl(item.video_versions[0].url);
-                        if (vUrl) {
-                            try { window.ReelBridge.onStoryMediaUrl(vUrl, false, user); } catch (e) {}
-                            count++;
-                        }
+                        if (emitStoryMedia(item.video_versions[0].url, false, user)) count++;
                     } else if (item.image_versions2 && item.image_versions2.candidates && item.image_versions2.candidates.length > 0) {
-                        var imgUrl = normalizeUrl(item.image_versions2.candidates[0].url);
-                        if (imgUrl) {
-                            try { window.ReelBridge.onStoryMediaUrl(imgUrl, true, user); } catch (e) {}
-                            count++;
-                        }
+                        if (emitStoryMedia(item.image_versions2.candidates[0].url, true, user)) count++;
                     }
                 }
                 return count;
             }
 
-            // Recursively scan any GraphQL/REST JSON structure for story items
             function findStoryItemsDeep(node, fallbackOwner, depth, visited) {
                 if (!node || typeof node !== 'object' || depth > 14) return 0;
                 if (visited.indexOf(node) !== -1) return 0;
@@ -228,8 +233,46 @@ class WebFragment : Fragment() {
                 return total;
             }
 
-            // Load active Story Tray users so the user can pick one from a list
-            window.__loadStoryTrayUsers = async function() {
+            window.__runGhostStoryStep = function(ownerHint) {
+                var owner = ownerHint || window.__ghostStoryOwner || 'story';
+                try {
+                    var buttons = document.querySelectorAll('button, [role="button"]');
+                    for (var i = 0; i < buttons.length; i++) {
+                        var txt = (buttons[i].innerText || buttons[i].textContent || '').trim().toLowerCase();
+                        if (txt === 'view story' || txt === 'continue' || txt === 'watch story') {
+                            buttons[i].click();
+                            break;
+                        }
+                    }
+                } catch (e) {}
+
+                try {
+                    var vids = document.querySelectorAll('video');
+                    for (var v = 0; v < vids.length; v++) {
+                        vids[v].muted = true;
+                        var src = vids[v].currentSrc || vids[v].src || '';
+                        if (src.indexOf('http') === 0) {
+                            emitStoryMedia(src, false, owner);
+                        }
+                    }
+                    var imgs = document.querySelectorAll('img');
+                    for (var m = 0; m < imgs.length; m++) {
+                        var img = imgs[m];
+                        var iSrc = img.currentSrc || img.src || '';
+                        if (iSrc.indexOf('http') === 0 &&
+                            (iSrc.indexOf('cdninstagram') !== -1 || iSrc.indexOf('fbcdn') !== -1) &&
+                            (img.naturalWidth >= 400 || img.clientHeight >= 300) &&
+                            iSrc.indexOf('s150x150') === -1 && iSrc.indexOf('s320x320') === -1) {
+                            emitStoryMedia(iSrc, true, owner);
+                        }
+                    }
+                } catch (e2) {}
+
+                try {
+                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, which: 39, bubbles: true }));
+                } catch (e3) {}
+            };
+                     window.__loadStoryTrayUsers = async function() {
                 try {
                     var trayRes = await fetch('https://www.instagram.com/api/v1/feed/reels_tray/', {
                         headers: igHeaders(),
@@ -253,12 +296,7 @@ class WebFragment : Fragment() {
                             window.__trayItemsByUser[uname] = item.items;
                         }
                         var hasUnseen = (item.latest_reel_media || 0) > (item.seen || 0);
-                        users.push({
-                            id: rawId,
-                            username: uname,
-                            fullName: fname,
-                            hasUnseen: hasUnseen
-                        });
+                        users.push({ id: rawId, username: uname, fullName: fname, hasUnseen: hasUnseen });
                     }
                     window.ReelBridge.onStoryTrayUsers(JSON.stringify(users));
                 } catch (e) {
@@ -266,7 +304,6 @@ class WebFragment : Fragment() {
                 }
             };
 
-            // Fetch a selected user's stories silently without opening the story player
             window.__fetchStoriesAnonymously = async function(targetUsername, targetUserId) {
                 try {
                     var cleanUser = (targetUsername || '').replace(/^@+/, '').trim();
@@ -276,12 +313,10 @@ class WebFragment : Fragment() {
                     window.ReelBridge.onStoryStatus('Fetching stories for ' + label + '...');
                     var saved = 0;
 
-                    // Stage 0: Check if reels_tray already cached items for this user
                     if (cleanUser && window.__trayItemsByUser && window.__trayItemsByUser[cleanUser]) {
                         saved += processStoryItems(window.__trayItemsByUser[cleanUser], cleanUser);
                     }
 
-                    // Resolve userId if not already known
                     if (!userId && cleanUser.length > 0) {
                         try {
                             var profRes = await fetch('https://www.instagram.com/api/v1/users/web_profile_info/?username=' + encodeURIComponent(cleanUser), {
@@ -295,7 +330,6 @@ class WebFragment : Fragment() {
                         } catch (e0) {}
                     }
 
-                    // Stage 1: Single-user reels_media endpoint
                     if (saved === 0 && userId) {
                         try {
                             var mediaRes = await fetch('https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=' + encodeURIComponent(userId), {
@@ -309,7 +343,6 @@ class WebFragment : Fragment() {
                         } catch (e1) {}
                     }
 
-                    // Stage 2: Direct user story feed endpoint
                     if (saved === 0 && userId) {
                         try {
                             var userStoryRes = await fetch('https://www.instagram.com/api/v1/feed/user/' + encodeURIComponent(userId) + '/story/', {
@@ -323,34 +356,10 @@ class WebFragment : Fragment() {
                         } catch (e2) {}
                     }
 
-                    // Stage 3: Fetch story page HTML directly (shares session cookies, never triggers Seen)
-                    if (saved === 0 && cleanUser.length > 0) {
-                        try {
-                            var htmlRes = await fetch('https://www.instagram.com/stories/' + encodeURIComponent(cleanUser) + '/', {
-                                credentials: 'include'
-                            });
-                            if (htmlRes.ok) {
-                                var htmlText = await htmlRes.text();
-                                var scriptRegex = /<script[^>]*type="application\/json"[^>]*>([\s\S]*?)<\/script>/gi;
-                                var m;
-                                while ((m = scriptRegex.exec(htmlText)) !== null) {
-                                    var rawJson = m[1];
-                                    if (rawJson && (rawJson.indexOf('video_versions') !== -1 || rawJson.indexOf('image_versions2') !== -1)) {
-                                        try {
-                                            var parsedObj = JSON.parse(rawJson);
-                                            saved += findStoryItemsDeep(parsedObj, cleanUser, 0, []);
-                                        } catch (parseErr) {}
-                                    }
-                                }
-                            }
-                        } catch (e3) {}
-                    }
-
                     if (saved > 0) {
                         window.ReelBridge.onStoryStatus('Downloading ' + saved + ' stories from ' + label + ' silently');
                     } else if (cleanUser.length > 0) {
-                        // Stage 4: Open story silently in background Ghost Mode so Instagram's client GraphQL loads it
-                        window.ReelBridge.onStoryStatus('Loading ' + label + ' in Ghost Mode...');
+                        window.ReelBridge.onStoryStatus('Opening ' + label + ' in Ghost Mode...');
                         window.ReelBridge.onFallbackGhostStory(cleanUser);
                     } else {
                         window.ReelBridge.onStoryStatus('No active stories found for ' + label);
@@ -359,11 +368,14 @@ class WebFragment : Fragment() {
                     window.ReelBridge.onStoryStatus('Story fetch error: verify login in Instagram tab');
                 }
             };
-
-            function queueFeedMediaUrl(rawUrl) {
+                        function queueFeedMediaUrl(rawUrl) {
                 var clean = normalizeUrl(rawUrl);
                 if (!isMediaUrl(clean)) return;
                 var baseKey = clean.split('?')[0];
+                if (window.location.pathname.indexOf('/stories/') !== -1) {
+                    emitStoryMedia(clean, false, window.__ghostStoryOwner || 'story');
+                    return;
+                }
                 if (seenBaseKeys[baseKey] || sentFeedBaseKeys[baseKey]) return;
                 sentFeedBaseKeys[baseKey] = true;
                 window.__lastMediaCaptureTime = Date.now();
@@ -387,11 +399,11 @@ class WebFragment : Fragment() {
                 if (!text || typeof text !== 'string') return;
                 if (text.indexOf('cdninstagram') === -1 && text.indexOf('fbcdn') === -1) return;
 
-                if (text.indexOf('reels_media') !== -1 || text.indexOf('xdt_api__v1__feed__reels_media') !== -1 || text.indexOf('story') !== -1) {
+                if (text.indexOf('reels_media') !== -1 || text.indexOf('xdt_api__v1__feed__reels_media') !== -1 || text.indexOf('video_versions') !== -1 || text.indexOf('image_versions2') !== -1) {
                     try {
                         var parsed = JSON.parse(text);
                         var pathMatch = window.location.pathname.match(/^\/stories\/([^\/]+)/);
-                        var defaultOwner = pathMatch ? pathMatch[1] : 'story';
+                        var defaultOwner = pathMatch ? pathMatch[1] : (window.__ghostStoryOwner || 'story');
                         findStoryItemsDeep(parsed, defaultOwner, 0, []);
                     } catch (e) {}
                 }
@@ -408,7 +420,7 @@ class WebFragment : Fragment() {
                     var scripts = document.querySelectorAll('script[type="application/json"], script:not([src])');
                     for (var i = 0; i < scripts.length; i++) {
                         var s = scripts[i];
-                            if (s.__reelScanned) continue;
+                        if (s.__reelScanned) continue;
                         var content = s.textContent || '';
                         if (content.length > 200 && (content.indexOf('.mp4') !== -1 || content.indexOf('video_versions') !== -1 || content.indexOf('reels_media') !== -1)) {
                             s.__reelScanned = true;
@@ -429,7 +441,6 @@ class WebFragment : Fragment() {
                 }
             } catch (e) {}
 
-            // Intercept fetch(): block Story "seen" receipts AND capture feed/story media
             if (window.fetch) {
                 var origFetch = window.fetch;
                 window.fetch = function() {
@@ -453,9 +464,7 @@ class WebFragment : Fragment() {
                     });
                 };
             }
-
-            // Intercept XMLHttpRequest: block Story "seen" receipts AND capture feed/story media
-            if (window.XMLHttpRequest) {
+                        if (window.XMLHttpRequest) {
                 var origOpen = XMLHttpRequest.prototype.open;
                 var origSend = XMLHttpRequest.prototype.send;
                 XMLHttpRequest.prototype.open = function(method, url) {
@@ -565,8 +574,7 @@ class WebFragment : Fragment() {
                 }
                 return false;
             }
-
-            function findForegroundPlayingVideo() {
+                        function findForegroundPlayingVideo() {
                 var videos = document.querySelectorAll('video');
                 var vh = window.innerHeight || document.documentElement.clientHeight;
                 var best = null;
@@ -751,13 +759,32 @@ class WebFragment : Fragment() {
         wv.resumeTimers()
         val clean = username.replace(Regex("[^a-zA-Z0-9._]"), "")
         if (clean.isEmpty()) return
+
+        wv.evaluateJavascript("window.__ghostStoryOwner = '$clean';", null)
         wv.loadUrl("https://www.instagram.com/stories/$clean/")
-        // Return back to Home feed quietly after GraphQL story payload is intercepted
+
+        for (step in 1..6) {
+            val delayMs = step * 1400L
+            batchPollHandler.postDelayed({
+                if (isAdded && webView != null) {
+                    webView?.onResume()
+                    webView?.resumeTimers()
+                    webView?.evaluateJavascript(
+                        "if (window.__runGhostStoryStep) window.__runGhostStoryStep('$clean');",
+                        null
+                    )
+                }
+            }, delayMs)
+        }
+
         batchPollHandler.postDelayed({
-            if (isAdded && webView != null && (webView?.url?.contains("/stories/") == true)) {
-                webView?.loadUrl("https://www.instagram.com/")
+            if (isAdded && webView != null) {
+                ReelCacheManager.notifyStoryStatus("Ghost Mode finished for @$clean — tap Refresh")
+                if (webView?.url?.contains("/stories/") == true) {
+                    webView?.loadUrl("https://www.instagram.com/")
+                }
             }
-        }, 4500L)
+        }, 9200L)
     }
 
     private fun autoScrollFeedSilently() {
@@ -901,7 +928,7 @@ class WebFragment : Fragment() {
         }
 
         @JavascriptInterface
-        fun onStoryStatus(message: String){
+        fun onStoryStatus(message: String) {
             ReelCacheManager.notifyStoryStatus(message)
         }
 
