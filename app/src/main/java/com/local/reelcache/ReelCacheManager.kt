@@ -1,6 +1,7 @@
 package com.local.reelcache
 
 import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -8,8 +9,11 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.webkit.CookieManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -35,6 +40,7 @@ object ReelCacheManager {
     private const val MAX_CACHE_BYTES = 1024L * 1024L * 1024L // 1 GB limit
     private const val MIN_VIDEO_BYTES = 200_000L
     private const val MIN_AUDIO_BYTES = 8_000L
+    private const val MIN_IMAGE_BYTES = 12_000L
     private const val NORMAL_MAX_IN_FLIGHT = 28
     private const val BATCH_MAX_IN_FLIGHT = 36
     private const val MAX_SILENT_RETRIES = 2
@@ -49,6 +55,7 @@ object ReelCacheManager {
     private val batchRemaining = AtomicInteger(0)
     var onBatchProgressListener: ((remaining: Int, newReelSaved: Boolean) -> Unit)? = null
     var onSilentReelRetryListener: (() -> Unit)? = null
+    var onStoryStatusListener: ((message: String) -> Unit)? = null
 
     private data class CaptureRecord(
         val url: String,
@@ -88,7 +95,13 @@ object ReelCacheManager {
         }
     }
 
-    private fun onUniqueReelSaved() {
+    fun notifyStoryStatus(message: String) {
+        mainHandler.post {
+            onStoryStatusListener?.invoke(message)
+        }
+    }
+
+    private fun onUniqueItemSaved() {
         val prev = batchRemaining.get()
         if (prev > 0) {
             val updated = (prev - 1).coerceAtLeast(0)
@@ -114,6 +127,7 @@ object ReelCacheManager {
     }
 
     private fun isIdSeen(context: Context, fileId: String): Boolean {
+        if (fileId.startsWith("story_")) return false
         if (seenIdsMemory.containsKey(fileId)) return true
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val stored = prefs.getStringSet(KEY_SEEN_IDS, emptySet()) ?: emptySet()
@@ -125,6 +139,7 @@ object ReelCacheManager {
     }
 
     private fun recordSeenId(context: Context, fileId: String) {
+        if (fileId.startsWith("story_")) return
         seenIdsMemory[fileId] = true
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = prefs.getStringSet(KEY_SEEN_IDS, emptySet()) ?: emptySet()
@@ -153,6 +168,81 @@ object ReelCacheManager {
                 if (savedFile.exists()) {
                     savedFile.delete()
                 }
+            }
+        }
+    }
+
+    fun enqueueStoryDownload(
+        context: Context,
+        rawUrl: String,
+        userAgent: String,
+        isImage: Boolean,
+        username: String
+    ) {
+        if (!rawUrl.startsWith("http")) return
+        val cleanUrl = stripByteRange(rawUrl)
+        val safeUser = username.replace(Regex("[^a-zA-Z0-9._]"), "").take(24).ifEmpty { "user" }
+        val hash = hashUrlPath(cleanUrl)
+        val ext = if (isImage) "jpg" else "mp4"
+        val fileId = "story_${safeUser}_$hash"
+        val targetFile = File(getCacheFolder(context), "$fileId.$ext")
+
+        if (targetFile.exists() && targetFile.length() > MIN_IMAGE_BYTES) return
+        if (inFlight.putIfAbsent(fileId, true) != null) return
+
+        val appContext = context.applicationContext
+        scope.launch {
+            try {
+                downloadSemaphore.withPermit {
+                    val tempFile = File(getTempFolder(appContext), "$fileId.tmp")
+                    val connection = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 20000
+                        readTimeout = 60000
+                        setRequestProperty("User-Agent", userAgent)
+                        setRequestProperty("Accept-Encoding", "identity")
+                        val cookies = CookieManager.getInstance().getCookie(cleanUrl)
+                        if (!cookies.isNullOrEmpty()) {
+                            setRequestProperty("Cookie", cookies)
+                        }
+                    }
+
+                    connection.connect()
+                    if (connection.responseCode in 200..299) {
+                        connection.inputStream.use { input ->
+                            FileOutputStream(tempFile).use { output ->
+                                input.copyTo(output, bufferSize = 32 * 1024)
+                            }
+                        }
+                        if (isImage) {
+                            if (tempFile.length() > MIN_IMAGE_BYTES) {
+                                if (targetFile.exists()) targetFile.delete()
+                                if (tempFile.renameTo(targetFile)) {
+                                    enforceStorageLimit(appContext)
+                                    onUniqueItemSaved()
+                                }
+                            } else {
+                                tempFile.delete()
+                            }
+                        } else {
+                            // Video story from Instagram API is already progressive MP4 with audio
+                            val info = inspectMedia(tempFile)
+                            if (info != null && info.hasVideo && tempFile.length() > MIN_IMAGE_BYTES) {
+                                if (targetFile.exists()) targetFile.delete()
+                                if (tempFile.renameTo(targetFile)) {
+                                    enforceStorageLimit(appContext)
+                                    onUniqueItemSaved()
+                                }
+                            } else {
+                                tempFile.delete()
+                            }
+                        }
+                    }
+                    connection.disconnect()
+                }
+            } catch (_: Exception) {
+            } finally {
+                inFlight.remove(fileId)
             }
         }
     }
@@ -226,7 +316,6 @@ object ReelCacheManager {
                     connection.disconnect()
                 }
             } catch (_: Exception) {
-                // Ignore aborted streams
             } finally {
                 inFlight.remove(fileId)
             }
@@ -346,7 +435,7 @@ object ReelCacheManager {
         if (audioDurationMs <= 0L) return false
         val recentCutoff = System.currentTimeMillis() - 15 * 60 * 1000L
         val rawFiles = getCacheFolder(context).listFiles { file ->
-            file.isFile && file.name.endsWith(".mp4") && file.length() > MIN_VIDEO_BYTES
+            file.isFile && file.name.endsWith(".mp4") && !file.name.startsWith("story_") && file.length() > MIN_VIDEO_BYTES
         } ?: return false
 
         for (existing in rawFiles) {
@@ -364,7 +453,7 @@ object ReelCacheManager {
                     existing.delete()
                     muxedOut.renameTo(existing)
                     enforceStorageLimit(context)
-                    onUniqueReelSaved()
+                    onUniqueItemSaved()
                     return true
                 }
             }
@@ -391,6 +480,7 @@ object ReelCacheManager {
             val existingReels = getCachedReels(context)
 
             for (existing in existingReels) {
+                if (existing.name.endsWith(".jpg") || existing.name.startsWith("story_")) continue
                 if (existing.lastModified() < recentCutoff) continue
                 val existingInfo = inspectMedia(existing) ?: continue
                 if (durationMs > 0L && abs(existingInfo.durationMs - durationMs) <= 800L) {
@@ -412,7 +502,7 @@ object ReelCacheManager {
             if (candidateFile.renameTo(preferredTarget)) {
                 retryCounts.remove(preferredTarget.nameWithoutExtension)
                 enforceStorageLimit(context)
-                onUniqueReelSaved()
+                onUniqueItemSaved()
             }
             Unit
         }
@@ -556,11 +646,19 @@ object ReelCacheManager {
 
     fun getCachedReels(context: Context): List<File> {
         val files = getCacheFolder(context).listFiles { file ->
-            file.isFile && file.name.endsWith(".mp4") && file.length() > MIN_VIDEO_BYTES
+            file.isFile && (
+                (file.name.endsWith(".jpg") && file.length() > MIN_IMAGE_BYTES) ||
+                (file.name.endsWith(".mp4") && file.name.startsWith("story_") && file.length() > MIN_IMAGE_BYTES) ||
+                (file.name.endsWith(".mp4") && file.length() > MIN_VIDEO_BYTES)
+            )
         } ?: return emptyList()
 
-        val validReels = mutableListOf<File>()
+        val validItems = mutableListOf<File>()
         for (file in files) {
+            if (file.name.endsWith(".jpg") || file.name.startsWith("story_")) {
+                validItems.add(file)
+                continue
+            }
             val id = file.nameWithoutExtension
             if (isIdSeen(context, id)) {
                 file.delete()
@@ -568,18 +666,72 @@ object ReelCacheManager {
             }
             val info = inspectMedia(file)
             if (info != null && info.hasVideo && info.hasAudio) {
-                validReels.add(file)
+                validItems.add(file)
             } else if (info != null && info.hasVideo && !info.hasAudio) {
                 file.delete()
                 triggerRetryForSilentTrack(context, id)
             }
         }
-        return validReels.sortedByDescending { it.lastModified() }
+        // Sort newest items first (Stories fetched most recently appear right at the top)
+        return validItems.sortedByDescending { it.lastModified() }
     }
 
     fun getTotalSizeMB(context: Context): Double {
         val bytes = getCachedReels(context).sumOf { it.length() }
         return bytes / (1024.0 * 1024.0)
+    }
+
+    fun saveToGallery(context: Context, file: File): Boolean {
+        if (!file.exists()) return false
+        val isImage = file.name.endsWith(".jpg")
+        val mimeType = if (isImage) "image/jpeg" else "video/mp4"
+        val displayName = "InstaOffline_${System.currentTimeMillis()}.${if (isImage) "jpg" else "mp4"}"
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val collection = if (isImage) {
+                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                }
+                val relativeDir = if (isImage) {
+                    Environment.DIRECTORY_PICTURES + "/OfflineInsta"
+                } else {
+                    Environment.DIRECTORY_MOVIES + "/OfflineInsta"
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = context.contentResolver.insert(collection, values) ?: return false
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(file).use { input ->
+                        input.copyTo(out)
+                    }
+                }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+                true
+            } else {
+                val baseDir = Environment.getExternalStoragePublicDirectory(
+                    if (isImage) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
+                )
+                val outDir = File(baseDir, "OfflineInsta")
+                if (!outDir.exists()) outDir.mkdirs()
+                val outFile = File(outDir, displayName)
+                FileInputStream(file).use { input ->
+                    FileOutputStream(outFile).use { out ->
+                        input.copyTo(out)
+                    }
+                }
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun clearAll(context: Context) {
