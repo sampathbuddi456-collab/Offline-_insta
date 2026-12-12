@@ -11,7 +11,7 @@
         android:background="#141414"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="10dp"
+        android:paddingStart="8dp"
         android:paddingEnd="4dp">
 
         <TextView
@@ -21,9 +21,22 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="0 Reels • 0 MB"
+            android:text="0 Items • 0 MB"
             android:textColor="#FFFFFF"
-            android:textSize="12sp"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btn_stories"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:minWidth="0dp"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
+            android:text="Stories"
+            android:textColor="#FF9F1C"
+            android:textSize="11sp"
             android:textStyle="bold" />
 
         <Button
@@ -32,11 +45,11 @@
             android:layout_width="wrap_content"
             android:layout_height="36dp"
             android:minWidth="0dp"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp"
+            android:paddingStart="6dp"
+            android:paddingEnd="6dp"
             android:text="10+"
             android:textColor="#52B788"
-            android:textSize="12sp"
+            android:textSize="11sp"
             android:textStyle="bold" />
 
         <Button
@@ -45,8 +58,8 @@
             android:layout_width="wrap_content"
             android:layout_height="36dp"
             android:minWidth="0dp"
-            android:paddingStart="6dp"
-            android:paddingEnd="6dp"
+            android:paddingStart="5dp"
+            android:paddingEnd="5dp"
             android:text="Shuffle"
             android:textColor="#FFD166"
             android:textSize="11sp" />
@@ -57,8 +70,8 @@
             android:layout_width="wrap_content"
             android:layout_height="36dp"
             android:minWidth="0dp"
-            android:paddingStart="6dp"
-            android:paddingEnd="6dp"
+            android:paddingStart="5dp"
+            android:paddingEnd="5dp"
             android:text="Refresh"
             android:textColor="#4EA8DE"
             android:textSize="11sp" />
@@ -69,8 +82,8 @@
             android:layout_width="wrap_content"
             android:layout_height="36dp"
             android:minWidth="0dp"
-            android:paddingStart="6dp"
-            android:paddingEnd="6dp"
+            android:paddingStart="5dp"
+            android:paddingEnd="5dp"
             android:text="Clear"
             android:textColor="#FF595E"
             android:textSize="11sp" />
@@ -94,7 +107,7 @@
             android:layout_gravity="center"
             android:gravity="center"
             android:padding="24dp"
-            android:text="No cached Reels yet.\nTap 10+ above or watch Reels in the Instagram tab to cache them automatically."
+            android:text="No cached Stories or Reels yet.\nTap Stories or 10+ above to fetch them anonymously without opening them."
             android:textColor="#AAAAAA"
             android:textSize="15sp"
             android:visibility="gone" />
