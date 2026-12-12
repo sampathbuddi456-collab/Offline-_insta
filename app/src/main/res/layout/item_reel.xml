@@ -14,7 +14,15 @@
         app:surface_type="texture_view"
         app:use_controller="false" />
 
-    <!-- Right-side Instagram-style quick controls -->
+    <ImageView
+        android:id="@+id/story_image_view"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="Story Image"
+        android:scaleType="fitCenter"
+        android:visibility="gone" />
+
+    <!-- Right-side quick controls -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -23,6 +31,18 @@
         android:layout_marginBottom="92dp"
         android:gravity="center_horizontal"
         android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/btn_reel_save"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_marginBottom="12dp"
+            android:background="#991A1A1A"
+            android:gravity="center"
+            android:text="⬇"
+            android:textColor="#52B788"
+            android:textSize="18sp"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btn_reel_mute"
@@ -47,7 +67,7 @@
             android:textStyle="bold" />
     </LinearLayout>
 
-    <!-- Bottom Reel metadata, timestamp & scrubber bar -->
+    <!-- Bottom metadata, timestamp & scrubber bar -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
