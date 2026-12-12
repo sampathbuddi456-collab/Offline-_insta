@@ -13,11 +13,13 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ProgressBar
 import androidx.fragment.app.Fragment
+import java.io.ByteArrayInputStream
 
 class WebFragment : Fragment() {
 
@@ -118,7 +120,8 @@ class WebFragment : Fragment() {
             window.__lastMediaCaptureTime = 0;
             window.__userInteracted = false;
             window.__trayItemsByUser = {};
-            window.__ghostStoryOwner = '';
+            window.__allowedStoryUser = '';
+            window.__storyCaptureUntil = 0;
 
             window.__resetCapturedHistory = function() {
                 sentFeedBaseKeys = {};
@@ -144,8 +147,8 @@ class WebFragment : Fragment() {
             function isStorySeenRequest(url, bodyText) {
                 var u = (url || '').toLowerCase();
                 var b = (bodyText || '').toLowerCase();
-                if (u.indexOf('/stories/reel/seen') !== -1 || u.indexOf('reel/seen') !== -1) return true;
-                if (u.indexOf('graphql') !== -1 && (b.indexOf('seenmutation') !== -1 || b.indexOf('viewseenat') !== -1)) {
+                if (u.indexOf('/stories/reel/seen') !== -1 || u.indexOf('reel/seen') !== -1 || u.indexOf('/seen') !== -1) return true;
+                if (b.indexOf('seenmutation') !== -1 || b.indexOf('viewseenat') !== -1 || b.indexOf('polarisstoriesv3seen') !== -1 || b.indexOf('reelseen') !== -1) {
                     return true;
                 }
                 return false;
@@ -157,22 +160,34 @@ class WebFragment : Fragment() {
             }
 
             function igHeaders() {
+                var claim = '0';
+                try { claim = sessionStorage.getItem('www-claim-v2') || '0'; } catch (e) {}
                 return {
                     'x-ig-app-id': '936619743392459',
+                    'x-asbd-id': '129477',
+                    'x-ig-www-claim': claim,
                     'x-csrftoken': getCsrfToken(),
                     'x-requested-with': 'XMLHttpRequest',
                     'accept': '*/*'
                 };
             }
 
+            function isAllowedStoryOwner(owner) {
+                var allowed = (window.__allowedStoryUser || '').replace(/^@+/, '').trim().toLowerCase();
+                if (!allowed || Date.now() > (window.__storyCaptureUntil || 0)) return false;
+                var candidate = (owner || '').replace(/^@+/, '').trim().toLowerCase();
+                return candidate === allowed;
+            }
+
             function emitStoryMedia(url, isImage, owner) {
+                if (!isAllowedStoryOwner(owner)) return false;
                 var clean = normalizeUrl(url);
                 if (!clean || clean.indexOf('http') !== 0) return false;
                 var baseKey = clean.split('?')[0];
                 if (sentStoryBaseKeys[baseKey]) return false;
                 sentStoryBaseKeys[baseKey] = true;
                 try {
-                    window.ReelBridge.onStoryMediaUrl(clean, isImage, owner || 'story');
+                    window.ReelBridge.onStoryMediaUrl(clean, isImage, window.__allowedStoryUser);
                     return true;
                 } catch (e) {
                     return false;
@@ -184,7 +199,8 @@ class WebFragment : Fragment() {
                 for (var i = 0; i < items.length; i++) {
                     var item = items[i];
                     if (!item) continue;
-                    var user = (item.user && item.user.username) ? item.user.username : (ownerName || 'story');
+                    var user = (item.user && item.user.username) ? item.user.username : (ownerName || '');
+                    if (!isAllowedStoryOwner(user)) continue;
                     if (item.video_versions && item.video_versions.length > 0) {
                         if (emitStoryMedia(item.video_versions[0].url, false, user)) count++;
                     } else if (item.image_versions2 && item.image_versions2.candidates && item.image_versions2.candidates.length > 0) {
@@ -234,7 +250,17 @@ class WebFragment : Fragment() {
             }
 
             window.__runGhostStoryStep = function(ownerHint) {
-                var owner = ownerHint || window.__ghostStoryOwner || 'story';
+                var allowed = (window.__allowedStoryUser || ownerHint || '').replace(/^@+/, '').trim();
+                if (!allowed || Date.now() > (window.__storyCaptureUntil || 0)) return;
+
+                // Stop immediately if Instagram auto-advanced to a different user's story URL
+                var pathMatch = window.location.pathname.match(/^\/stories\/([^\/]+)/);
+                if (pathMatch && pathMatch[1].toLowerCase() !== allowed.toLowerCase()) {
+                    window.__allowedStoryUser = '';
+                    window.__storyCaptureUntil = 0;
+                    return;
+                }
+
                 try {
                     var buttons = document.querySelectorAll('button, [role="button"]');
                     for (var i = 0; i < buttons.length; i++) {
@@ -252,7 +278,7 @@ class WebFragment : Fragment() {
                         vids[v].muted = true;
                         var src = vids[v].currentSrc || vids[v].src || '';
                         if (src.indexOf('http') === 0) {
-                            emitStoryMedia(src, false, owner);
+                            emitStoryMedia(src, false, allowed);
                         }
                     }
                     var imgs = document.querySelectorAll('img');
@@ -263,16 +289,12 @@ class WebFragment : Fragment() {
                             (iSrc.indexOf('cdninstagram') !== -1 || iSrc.indexOf('fbcdn') !== -1) &&
                             (img.naturalWidth >= 400 || img.clientHeight >= 300) &&
                             iSrc.indexOf('s150x150') === -1 && iSrc.indexOf('s320x320') === -1) {
-                            emitStoryMedia(iSrc, true, owner);
+                            emitStoryMedia(iSrc, true, allowed);
                         }
                     }
                 } catch (e2) {}
-
-                try {
-                    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, which: 39, bubbles: true }));
-                } catch (e3) {}
             };
-                     window.__loadStoryTrayUsers = async function() {
+                        window.__loadStoryTrayUsers = async function() {
                 try {
                     var trayRes = await fetch('https://www.instagram.com/api/v1/feed/reels_tray/', {
                         headers: igHeaders(),
@@ -293,7 +315,7 @@ class WebFragment : Fragment() {
                         if (!rawId || rawId.indexOf('highlight:') === 0 || !uname || seenIds[rawId]) continue;
                         seenIds[rawId] = true;
                         if (Array.isArray(item.items) && item.items.length > 0) {
-                            window.__trayItemsByUser[uname] = item.items;
+                            window.__trayItemsByUser[uname.toLowerCase()] = item.items;
                         }
                         var hasUnseen = (item.latest_reel_media || 0) > (item.seen || 0);
                         users.push({ id: rawId, username: uname, fullName: fname, hasUnseen: hasUnseen });
@@ -310,11 +332,16 @@ class WebFragment : Fragment() {
                     var userId = (targetUserId || '').trim();
                     var label = cleanUser.length > 0 ? ('@' + cleanUser) : userId;
 
+                    // Lock story capture strictly to this single selected username for 20 seconds
+                    window.__allowedStoryUser = cleanUser;
+                    window.__storyCaptureUntil = Date.now() + 20000;
+
                     window.ReelBridge.onStoryStatus('Fetching stories for ' + label + '...');
                     var saved = 0;
 
-                    if (cleanUser && window.__trayItemsByUser && window.__trayItemsByUser[cleanUser]) {
-                        saved += processStoryItems(window.__trayItemsByUser[cleanUser], cleanUser);
+                    var lowerUser = cleanUser.toLowerCase();
+                    if (lowerUser && window.__trayItemsByUser && window.__trayItemsByUser[lowerUser]) {
+                        saved += processStoryItems(window.__trayItemsByUser[lowerUser], cleanUser);
                     }
 
                     if (!userId && cleanUser.length > 0) {
@@ -338,7 +365,7 @@ class WebFragment : Fragment() {
                             });
                             if (mediaRes.ok) {
                                 var mediaJson = await mediaRes.json();
-                                saved += findStoryItemsDeep(mediaJson, cleanUser || label, 0, []);
+                                saved += findStoryItemsDeep(mediaJson, cleanUser, 0, []);
                             }
                         } catch (e1) {}
                     }
@@ -351,12 +378,14 @@ class WebFragment : Fragment() {
                             });
                             if (userStoryRes.ok) {
                                 var userStoryJson = await userStoryRes.json();
-                                saved += findStoryItemsDeep(userStoryJson, cleanUser || label, 0, []);
+                                saved += findStoryItemsDeep(userStoryJson, cleanUser, 0, []);
                             }
                         } catch (e2) {}
                     }
 
                     if (saved > 0) {
+                        window.__allowedStoryUser = '';
+                        window.__storyCaptureUntil = 0;
                         window.ReelBridge.onStoryStatus('Downloading ' + saved + ' stories from ' + label + ' silently');
                     } else if (cleanUser.length > 0) {
                         window.ReelBridge.onStoryStatus('Opening ' + label + ' in Ghost Mode...');
@@ -373,7 +402,9 @@ class WebFragment : Fragment() {
                 if (!isMediaUrl(clean)) return;
                 var baseKey = clean.split('?')[0];
                 if (window.location.pathname.indexOf('/stories/') !== -1) {
-                    emitStoryMedia(clean, false, window.__ghostStoryOwner || 'story');
+                    if (window.__allowedStoryUser && Date.now() <= (window.__storyCaptureUntil || 0)) {
+                        emitStoryMedia(clean, false, window.__allowedStoryUser);
+                    }
                     return;
                 }
                 if (seenBaseKeys[baseKey] || sentFeedBaseKeys[baseKey]) return;
@@ -399,13 +430,20 @@ class WebFragment : Fragment() {
                 if (!text || typeof text !== 'string') return;
                 if (text.indexOf('cdninstagram') === -1 && text.indexOf('fbcdn') === -1) return;
 
-                if (text.indexOf('reels_media') !== -1 || text.indexOf('xdt_api__v1__feed__reels_media') !== -1 || text.indexOf('video_versions') !== -1 || text.indexOf('image_versions2') !== -1) {
-                    try {
-                        var parsed = JSON.parse(text);
-                        var pathMatch = window.location.pathname.match(/^\/stories\/([^\/]+)/);
-                        var defaultOwner = pathMatch ? pathMatch[1] : (window.__ghostStoryOwner || 'story');
-                        findStoryItemsDeep(parsed, defaultOwner, 0, []);
-                    } catch (e) {}
+                // Only parse story items when the user explicitly requested a specific story account
+                if (window.__allowedStoryUser && Date.now() <= (window.__storyCaptureUntil || 0)) {
+                    if (text.indexOf('reels_media') !== -1 || text.indexOf('xdt_api__v1__feed__reels_media') !== -1 || text.indexOf('video_versions') !== -1 || text.indexOf('image_versions2') !== -1) {
+                        try {
+                            var parsed = JSON.parse(text);
+                            findStoryItemsDeep(parsed, window.__allowedStoryUser, 0, []);
+                        } catch (e) {}
+                    }
+                    return;
+                }
+
+                // Ignore story tray JSON responses on Home feed so unselected stories never mix with Reels
+                if (text.indexOf('reels_tray') !== -1 || text.indexOf('xdt_api__v1__feed__reels_tray') !== -1) {
+                    return;
                 }
 
                 var matches = text.match(/https?:\\\/\\\/[^"'\s<>]+\.mp4[^"'\s<>]*|https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/g);
@@ -441,7 +479,18 @@ class WebFragment : Fragment() {
                 }
             } catch (e) {}
 
-            if (window.fetch) {
+            // Block navigator.sendBeacon story-seen telemetry
+            if (navigator.sendBeacon) {
+                var origBeacon = navigator.sendBeacon.bind(navigator);
+                navigator.sendBeacon = function(url, data) {
+                    var bodyStr = typeof data === 'string' ? data : '';
+                    if (isStorySeenRequest(url, bodyStr) || (window.location.pathname.indexOf('/stories/') !== -1 && (url || '').indexOf('graphql') !== -1)) {
+                        return true;
+                    }
+                    return origBeacon(url, data);
+                };
+            }
+                        if (window.fetch) {
                 var origFetch = window.fetch;
                 window.fetch = function() {
                     var reqUrl = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url);
@@ -464,7 +513,8 @@ class WebFragment : Fragment() {
                     });
                 };
             }
-                        if (window.XMLHttpRequest) {
+
+            if (window.XMLHttpRequest) {
                 var origOpen = XMLHttpRequest.prototype.open;
                 var origSend = XMLHttpRequest.prototype.send;
                 XMLHttpRequest.prototype.open = function(method, url) {
@@ -541,8 +591,7 @@ class WebFragment : Fragment() {
                     } catch (e) {}
                 }
             }
-
-            function isVideoActuallyVisible(v) {
+                        function isVideoActuallyVisible(v) {
                 if (!v || v.paused || v.readyState < 2) return false;
                 var rect = v.getBoundingClientRect();
                 if (rect.width < 120 || rect.height < 180) return false;
@@ -574,7 +623,8 @@ class WebFragment : Fragment() {
                 }
                 return false;
             }
-                        function findForegroundPlayingVideo() {
+
+            function findForegroundPlayingVideo() {
                 var videos = document.querySelectorAll('video');
                 var vh = window.innerHeight || document.documentElement.clientHeight;
                 var best = null;
@@ -678,6 +728,23 @@ class WebFragment : Fragment() {
         }
 
         webView?.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val urlStr = request?.url?.toString()?.lowercase() ?: return null
+                if (urlStr.contains("instagram.com") &&
+                    (urlStr.contains("/stories/reel/seen") || urlStr.contains("/reel/seen"))
+                ) {
+                    return WebResourceResponse(
+                        "application/json",
+                        "UTF-8",
+                        ByteArrayInputStream("""{"status":"ok"}""".toByteArray())
+                    )
+                }
+                return null
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 view?.evaluateJavascript(passiveObserverScript, null)
@@ -760,10 +827,13 @@ class WebFragment : Fragment() {
         val clean = username.replace(Regex("[^a-zA-Z0-9._]"), "")
         if (clean.isEmpty()) return
 
-        wv.evaluateJavascript("window.__ghostStoryOwner = '$clean';", null)
+        wv.evaluateJavascript(
+            "window.__allowedStoryUser = '$clean'; window.__storyCaptureUntil = Date.now() + 12000;",
+            null
+        )
         wv.loadUrl("https://www.instagram.com/stories/$clean/")
 
-        for (step in 1..6) {
+        for (step in 1..5) {
             val delayMs = step * 1400L
             batchPollHandler.postDelayed({
                 if (isAdded && webView != null) {
@@ -779,12 +849,13 @@ class WebFragment : Fragment() {
 
         batchPollHandler.postDelayed({
             if (isAdded && webView != null) {
+                webView?.evaluateJavascript("window.__allowedStoryUser = ''; window.__storyCaptureUntil = 0;", null)
                 ReelCacheManager.notifyStoryStatus("Ghost Mode finished for @$clean — tap Refresh")
                 if (webView?.url?.contains("/stories/") == true) {
                     webView?.loadUrl("https://www.instagram.com/")
                 }
             }
-        }, 9200L)
+        }, 7800L)
     }
 
     private fun autoScrollFeedSilently() {
