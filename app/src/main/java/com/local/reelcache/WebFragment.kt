@@ -138,6 +138,127 @@ class WebFragment : Fragment() {
                        (url.indexOf('fbcdn') !== -1 && url.indexOf('video') !== -1);
             }
 
+            function isStorySeenRequest(url, bodyText) {
+                var u = (url || '').toLowerCase();
+                var b = (bodyText || '').toLowerCase();
+                if (u.indexOf('/stories/reel/seen') !== -1 || u.indexOf('reel/seen') !== -1) return true;
+                if (u.indexOf('graphql') !== -1 && (b.indexOf('seenmutation') !== -1 || b.indexOf('viewseenat') !== -1 || b.indexOf('reelmediaid') !== -1)) {
+                    return true;
+                }
+                return false;
+            }
+
+            function getCsrfToken() {
+                var m = document.cookie.match(/csrftoken=([^;]+)/);
+                return m ? m[1] : '';
+            }
+
+            // Fetch active stories directly via Instagram's authenticated web API without opening the story player
+            window.__fetchStoriesAnonymously = async function(targetUsername) {
+                var headers = {
+                    'x-ig-app-id': '936619743392459',
+                    'x-csrftoken': getCsrfToken(),
+                    'x-requested-with': 'XMLHttpRequest'
+                };
+
+                function processStoryItems(items, ownerName) {
+                    var count = 0;
+                    if (!items || !items.length) return 0;
+                    for (var i = 0; i < items.length; i++) {
+                        var item = items[i];
+                        var user = (item.user && item.user.username) ? item.user.username : (ownerName || 'story');
+                        if (item.video_versions && item.video_versions.length > 0) {
+                            var vUrl = item.video_versions[0].url;
+                            if (vUrl) {
+                                try { window.ReelBridge.onStoryMediaUrl(vUrl, false, user); } catch (e) {}
+                                count++;
+                            }
+                        } else if (item.image_versions2 && item.image_versions2.candidates && item.image_versions2.candidates.length > 0) {
+                            var imgUrl = item.image_versions2.candidates[0].url;
+                            if (imgUrl) {
+                                try { window.ReelBridge.onStoryMediaUrl(imgUrl, true, user); } catch (e) {}
+                                count++;
+                            }
+                        }
+                    }
+                    return count;
+                }
+
+                try {
+                    var cleanUser = (targetUsername || '').replace(/^@+/, '').trim();
+                    if (cleanUser.length > 0) {
+                        window.ReelBridge.onStoryStatus('Looking up @' + cleanUser + '...');
+                        var profRes = await fetch('/api/v1/users/web_profile_info/?username=' + encodeURIComponent(cleanUser), {
+                            headers: headers,
+                            credentials: 'include'
+                        });
+                        if (!profRes.ok) {
+                            window.ReelBridge.onStoryStatus('Could not find @' + cleanUser);
+                            return;
+                        }
+                        var profJson = await profRes.json();
+                        var userId = profJson && profJson.data && profJson.data.user && profJson.data.user.id;
+                        if (!userId) {
+                            window.ReelBridge.onStoryStatus('User @' + cleanUser + ' not found or private');
+                            return;
+                        }
+                        var mediaRes = await fetch('/api/v1/feed/reels_media/?reel_ids=' + encodeURIComponent(userId), {
+                            headers: headers,
+                            credentials: 'include'
+                        });
+                        var mediaJson = await mediaRes.json();
+                        var reelsMap = mediaJson && mediaJson.reels;
+                        var reelObj = reelsMap ? (reelsMap[userId] || reelsMap[Object.keys(reelsMap)[0]]) : null;
+                        var items = (reelObj && reelObj.items) ? reelObj.items : [];
+                        var saved = processStoryItems(items, cleanUser);
+                        if (saved > 0) {
+                            window.ReelBridge.onStoryStatus('Downloading ' + saved + ' stories from @' + cleanUser + ' silently');
+                        } else {
+                            window.ReelBridge.onStoryStatus('No active stories for @' + cleanUser);
+                        }
+                    } else {
+                        window.ReelBridge.onStoryStatus('Fetching Home tray stories silently...');
+                        var trayRes = await fetch('/api/v1/feed/reels_tray/', {
+                            headers: headers,
+                            credentials: 'include'
+                        });
+                        var trayJson = await trayRes.json();
+                        var trayList = (trayJson && trayJson.tray) ? trayJson.tray : [];
+                        var reelIds = [];
+                        for (var t = 0; t < trayList.length && reelIds.length < 12; t++) {
+                            if (trayList[t] && trayList[t].id) {
+                                reelIds.push(trayList[t].id);
+                            }
+                        }
+                        if (reelIds.length === 0) {
+                            window.ReelBridge.onStoryStatus('No stories found in tray');
+                            return;
+                        }
+                        var batchQuery = reelIds.map(function(id) { return 'reel_ids=' + encodeURIComponent(id); }).join('&');
+                        var batchRes = await fetch('/api/v1/feed/reels_media/?' + batchQuery, {
+                            headers: headers,
+                            credentials: 'include'
+                        });
+                        var batchJson = await batchRes.json();
+                        var batchReels = (batchJson && batchJson.reels) ? batchJson.reels : {};
+                        var totalSaved = 0;
+                        var keys = Object.keys(batchReels);
+                        for (var k = 0; k < keys.length; k++) {
+                            var entry = batchReels[keys[k]];
+                            var uName = (entry && entry.user && entry.user.username) ? entry.user.username : 'story';
+                            totalSaved += processStoryItems(entry ? entry.items : [], uName);
+                        }
+                        if (totalSaved > 0) {
+                            window.ReelBridge.onStoryStatus('Downloading ' + totalSaved + ' tray stories silently');
+                        } else {
+                            window.ReelBridge.onStoryStatus('No active tray stories found');
+                        }
+                    }
+                } catch (err) {
+                    window.ReelBridge.onStoryStatus('Story fetch error: please make sure you are logged in');
+                }
+            };
+
             function queueFeedMediaUrl(rawUrl) {
                 var clean = normalizeUrl(rawUrl);
                 if (!isMediaUrl(clean)) return;
@@ -197,9 +318,19 @@ class WebFragment : Fragment() {
                 }
             } catch (e) {}
 
+            // Intercept fetch(): block Story "seen" receipts AND capture feed/story media
             if (window.fetch) {
                 var origFetch = window.fetch;
                 window.fetch = function() {
+                    var reqUrl = typeof arguments[0] === 'string' ? arguments[0] : (arguments[0] && arguments[0].url);
+                    var opts = arguments[1] || {};
+                    var bodyStr = typeof opts.body === 'string' ? opts.body : '';
+                    if (isStorySeenRequest(reqUrl, bodyStr)) {
+                        return Promise.resolve(new Response('{"status":"ok"}', {
+                            status: 200,
+                            headers: { 'Content-Type': 'application/json' }
+                        }));
+                    }
                     return origFetch.apply(this, arguments).then(function(response) {
                         try {
                             var ct = response.headers && response.headers.get('content-type');
@@ -212,9 +343,24 @@ class WebFragment : Fragment() {
                 };
             }
 
+            // Intercept XMLHttpRequest: block Story "seen" receipts AND capture feed/story media
             if (window.XMLHttpRequest) {
+                var origOpen = XMLHttpRequest.prototype.open;
                 var origSend = XMLHttpRequest.prototype.send;
-                XMLHttpRequest.prototype.send = function() {
+                XMLHttpRequest.prototype.open = function(method, url) {
+                    this.__reqUrl = url;
+                    return origOpen.apply(this, arguments);
+                };
+                XMLHttpRequest.prototype.send = function(body) {
+                    var bodyStr = typeof body === 'string' ? body : '';
+                    if (isStorySeenRequest(this.__reqUrl, bodyStr)) {
+                        try {
+                            Object.defineProperty(this, 'status', { value: 200 });
+                            Object.defineProperty(this, 'readyState', { value: 4 });
+                            Object.defineProperty(this, 'responseText', { value: '{"status":"ok"}' });
+                        } catch (e) {}
+                        return;
+                    }
                     this.addEventListener('load', function() {
                         try {
                             if (typeof this.responseText === 'string') {
@@ -350,8 +496,10 @@ class WebFragment : Fragment() {
 
                 ensureUnmutedIfForeground(visibleVideo);
 
-                // Only mark the exact video element being watched for 3+ seconds as seen (never wipe upcoming prefetches)
-                if (window.__userInteracted && visibleVideo.currentTime >= 3.0) {
+                // Never delete Stories when user views them; only mark watched Reels as seen
+                if (window.location.pathname.indexOf('/stories/') === -1 &&
+                    window.__userInteracted &&
+                    visibleVideo.currentTime >= 3.0) {
                     var directSrc = visibleVideo.currentSrc || visibleVideo.src || '';
                     if (directSrc.indexOf('http') === 0) {
                         markDirectUrlAsSeen(directSrc);
@@ -451,6 +599,23 @@ class WebFragment : Fragment() {
         return view
     }
 
+    fun fetchStoriesAnonymously(username: String) {
+        val wv = webView ?: return
+        wv.onResume()
+        wv.resumeTimers()
+        val escaped = username.replace("\\", "\\\\").replace("'", "\\'")
+        wv.evaluateJavascript(
+            """
+            (function() {
+                if (window.__fetchStoriesAnonymously) {
+                    window.__fetchStoriesAnonymously('$escaped');
+                }
+            })();
+            """.trimIndent(),
+            null
+        )
+    }
+
     private fun autoScrollFeedSilently() {
         val wv = webView ?: return
         batchPollHandler.postDelayed({
@@ -461,7 +626,7 @@ class WebFragment : Fragment() {
                         if (window.__scanFeedScripts) window.__scanFeedScripts();
                         if (!window.__userInteracted) {
                             window.scrollBy(0, 900);
-                            setTimeout(function(){
+                            setTimeout(function() {
                                 if (!window.__userInteracted) window.scrollTo(0, 0);
                             }, 800);
                         }
@@ -584,5 +749,17 @@ class WebFragment : Fragment() {
             val ctx = context ?: return
             ReelCacheManager.markAsSeenAndDelete(ctx, url)
         }
+
+        @JavascriptInterface
+        fun onStoryMediaUrl(url: String, isImage: Boolean, username: String) {
+            val ctx = context ?: return
+            ReelCacheManager.enqueueStoryDownload(ctx, url, defaultUserAgent, isImage, username)
+        }
+
+        @JavascriptInterface
+        fun onStoryStatus(message: String) {
+            ReelCacheManager.notifyStoryStatus(message)
+        }
     }
 }
+                        
