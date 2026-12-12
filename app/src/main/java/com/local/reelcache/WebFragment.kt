@@ -44,38 +44,54 @@ class WebFragment : Fragment() {
                     window.__batchPreloadActive = true;
                     if (window.__scanFeedScripts) window.__scanFeedScripts();
                     var now = Date.now();
-                    if (!window.__lastMediaCaptureTime || (now - window.__lastMediaCaptureTime) > 2500) {
+                    if (!window.__lastMediaCaptureTime || (now - window.__lastMediaCaptureTime) > 2600) {
                         var vh = Math.max(window.innerHeight || 0, 640);
-                        var advanced = false;
-                        var all = document.querySelectorAll('div, main, section');
-                        for (var i = 0; i < all.length; i++) {
-                            var el = all[i];
-                            var st = window.getComputedStyle(el);
-                            if ((st.overflowY === 'scroll' || st.overflowY === 'auto') &&
-                                el.scrollHeight > el.clientHeight + 150 &&
-                                el.clientHeight >= vh * 0.5) {
-                                var step = Math.max(el.clientHeight, vh);
-                                el.scrollTop += step;
-                                advanced = true;
+                        var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
+                        vids.sort(function(a, b) {
+                            return a.getBoundingClientRect().top - b.getBoundingClientRect().top;
+                        });
+
+                        var currentIdx = -1;
+                        for (var i = 0; i < vids.length; i++) {
+                            var r = vids[i].getBoundingClientRect();
+                            if (r.height > 120 && r.top >= -120 && r.top < vh * 0.6) {
+                                currentIdx = i;
                                 break;
                             }
                         }
-                        if (!advanced) {
-                            window.scrollBy(0, vh);
+
+                        if (currentIdx >= 0 && currentIdx + 1 < vids.length) {
+                            var nextVid = vids[currentIdx + 1];
+                            nextVid.scrollIntoView({ behavior: 'auto', block: 'center' });
+                            if (!window.__webTabVisible) nextVid.muted = true;
+                            nextVid.play().catch(function() {});
+                        } else {
+                            var advanced = false;
+                            var all = document.querySelectorAll('div, main, section');
+                            for (var j = 0; j < all.length; j++) {
+                                var el = all[j];
+                                var st = window.getComputedStyle(el);
+                                if ((st.overflowY === 'scroll' || st.overflowY === 'auto') &&
+                                    el.scrollHeight > el.clientHeight + 150 &&
+                                    el.clientHeight >= vh * 0.5) {
+                                    el.scrollTop += Math.max(el.clientHeight, vh);
+                                    advanced = true;
+                                    break;
+                                }
+                            }
+                            if (!advanced) {
+                                window.scrollBy(0, vh);
+                            }
+                            try {
+                                document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true }));
+                            } catch (e) {}
                         }
-                        var target = document.elementFromPoint(180, Math.floor(vh / 2)) || document.body;
-                        try {
-                            target.dispatchEvent(new WheelEvent('wheel', { deltaY: vh, bubbles: true, cancelable: true }));
-                        } catch (e) {}
-                        try {
-                            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true }));
-                        } catch (e) {}
                         window.__lastMediaCaptureTime = now;
                     }
                     if (!window.__webTabVisible) {
-                        var vids = document.querySelectorAll('video');
-                        for (var j = 0; j < vids.length; j++) {
-                            vids[j].muted = true;
+                        var allVids = document.querySelectorAll('video');
+                        for (var k = 0; k < allVids.length; k++) {
+                            allVids[k].muted = true;
                         }
                     }
                 })();
@@ -94,9 +110,7 @@ class WebFragment : Fragment() {
 
             var sentFeedBaseKeys = {};
             var seenBaseKeys = {};
-            var recentResourceChunks = [];
             var activeVideo = null;
-            var activeStartTime = 0;
             var lastPath = window.location.pathname;
             window.__webTabVisible = true;
             window.__batchPreloadActive = false;
@@ -124,8 +138,7 @@ class WebFragment : Fragment() {
                        (url.indexOf('fbcdn') !== -1 && url.indexOf('video') !== -1);
             }
 
-            // Queue any feed Reel/video URL discovered in JSON or embedded page scripts without needing playback
-            function queueUnseenFeedUrl(rawUrl) {
+            function queueFeedMediaUrl(rawUrl) {
                 var clean = normalizeUrl(rawUrl);
                 if (!isMediaUrl(clean)) return;
                 var baseKey = clean.split('?')[0];
@@ -137,7 +150,7 @@ class WebFragment : Fragment() {
                 } catch (e) {}
             }
 
-            function markUrlAsSeen(rawUrl) {
+            function markDirectUrlAsSeen(rawUrl) {
                 var clean = normalizeUrl(rawUrl);
                 if (!isMediaUrl(clean)) return;
                 var baseKey = clean.split('?')[0];
@@ -154,11 +167,10 @@ class WebFragment : Fragment() {
                 var matches = text.match(/https?:\\\/\\\/[^"'\s<>]+\.mp4[^"'\s<>]*|https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/g);
                 if (!matches) return;
                 for (var i = 0; i < matches.length; i++) {
-                    queueUnseenFeedUrl(matches[i]);
+                    queueFeedMediaUrl(matches[i]);
                 }
             }
 
-            // Scan Instagram's SSR <script type="application/json"> tags for initial Home & Reels feed videos
             window.__scanFeedScripts = function() {
                 try {
                     var scripts = document.querySelectorAll('script[type="application/json"], script:not([src])');
@@ -176,7 +188,6 @@ class WebFragment : Fragment() {
 
             window.__scanFeedScripts();
 
-            // Watch for newly injected feed script payloads
             try {
                 var domObserver = new MutationObserver(function() {
                     window.__scanFeedScripts();
@@ -186,7 +197,6 @@ class WebFragment : Fragment() {
                 }
             } catch (e) {}
 
-            // Intercept fetch() API responses from Home timeline & Reels feed
             if (window.fetch) {
                 var origFetch = window.fetch;
                 window.fetch = function() {
@@ -202,7 +212,6 @@ class WebFragment : Fragment() {
                 };
             }
 
-            // Intercept XMLHttpRequest API responses
             if (window.XMLHttpRequest) {
                 var origSend = XMLHttpRequest.prototype.send;
                 XMLHttpRequest.prototype.send = function() {
@@ -217,26 +226,11 @@ class WebFragment : Fragment() {
                 };
             }
 
-            function recordResourceChunk(url) {
-                var clean = normalizeUrl(url);
-                if (!isMediaUrl(clean)) return;
-                var baseKey = clean.split('?')[0];
-                var now = Date.now();
-                recentResourceChunks.push({ baseKey: baseKey, url: clean, time: now });
-                if (recentResourceChunks.length > 80) {
-                    recentResourceChunks.shift();
-                }
-                // Also capture media streams loaded in background when user hasn't watched them
-                if (!window.__userInteracted || !window.__webTabVisible) {
-                    queueUnseenFeedUrl(clean);
-                }
-            }
-
             function drainResourceEntries() {
                 try {
                     var entries = performance.getEntriesByType('resource');
                     for (var i = 0; i < entries.length; i++) {
-                        recordResourceChunk(entries[i].name);
+                        queueFeedMediaUrl(entries[i].name);
                     }
                     if (entries.length > 60 && performance.clearResourceTimings) {
                         performance.clearResourceTimings();
@@ -249,7 +243,7 @@ class WebFragment : Fragment() {
                     var observer = new PerformanceObserver(function(list) {
                         var entries = list.getEntries();
                         for (var i = 0; i < entries.length; i++) {
-                            recordResourceChunk(entries[i].name);
+                            queueFeedMediaUrl(entries[i].name);
                         }
                         if (performance.clearResourceTimings) {
                             performance.clearResourceTimings();
@@ -351,28 +345,16 @@ class WebFragment : Fragment() {
 
                 if (visibleVideo !== activeVideo) {
                     activeVideo = visibleVideo;
-                    activeStartTime = Date.now();
                     visibleVideo.__unmuteBtnChecked = false;
                 }
 
                 ensureUnmutedIfForeground(visibleVideo);
 
-                // Only mark a Reel as "seen" if the user actively touched/scrolled the feed and watched 2.5s+
-                if (window.__userInteracted && visibleVideo.currentTime >= 2.5) {
+                // Only mark the exact video element being watched for 3+ seconds as seen (never wipe upcoming prefetches)
+                if (window.__userInteracted && visibleVideo.currentTime >= 3.0) {
                     var directSrc = visibleVideo.currentSrc || visibleVideo.src || '';
                     if (directSrc.indexOf('http') === 0) {
-                        markUrlAsSeen(directSrc);
-                    }
-
-                    var now = Date.now();
-                    var windowStart = Math.max(activeStartTime - 1500, now - 3500);
-                    for (var i = recentResourceChunks.length - 1; i >= 0; i--) {
-                        var item = recentResourceChunks[i];
-                        if (item.time >= windowStart) {
-                            markUrlAsSeen(item.url);
-                        } else {
-                            break;
-                        }
+                        markDirectUrlAsSeen(directSrc);
                     }
                 }
             }, 350);
@@ -391,7 +373,6 @@ class WebFragment : Fragment() {
 
         webView?.setLayerType(View.LAYER_TYPE_HARDWARE, null)
 
-        // Track genuine user touch/scroll so initial auto-playing items aren't deleted before user interacts
         webView?.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_DOWN) {
                 webView?.evaluateJavascript("window.__userInteracted = true;", null)
@@ -447,7 +428,6 @@ class WebFragment : Fragment() {
                 )
                 CookieManager.getInstance().flush()
 
-                // Automatically capture the user's feed on app launch without needing to watch any Reel
                 val current = url ?: ""
                 if (!initialFeedSyncStarted && current.contains("instagram.com") && !current.contains("/accounts/login")) {
                     initialFeedSyncStarted = true
@@ -473,7 +453,6 @@ class WebFragment : Fragment() {
 
     private fun autoScrollFeedSilently() {
         val wv = webView ?: return
-        // Trigger one quiet background feed pagination 3.5s after Home loads to fetch additional feed Reels
         batchPollHandler.postDelayed({
             if (isAdded && webView != null) {
                 wv.evaluateJavascript(
@@ -482,7 +461,7 @@ class WebFragment : Fragment() {
                         if (window.__scanFeedScripts) window.__scanFeedScripts();
                         if (!window.__userInteracted) {
                             window.scrollBy(0, 900);
-                            setTimeout(function() {
+                            setTimeout(function(){
                                 if (!window.__userInteracted) window.scrollTo(0, 0);
                             }, 800);
                         }
@@ -607,4 +586,3 @@ class WebFragment : Fragment() {
         }
     }
 }
-   
