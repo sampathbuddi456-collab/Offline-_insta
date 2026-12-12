@@ -1,18 +1,23 @@
 package com.local.reelcache
 
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.Fragment
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -61,25 +66,34 @@ class CacheFragment : Fragment() {
 
         updatePreloadButton(ReelCacheManager.getBatchRemaining())
 
-        ReelCacheManager.onBatchProgressListener = { remaining, newReelSaved ->
+        ReelCacheManager.onStoryStatusListener = { msg ->
+            if (isAdded && context != null) {
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        ReelCacheManager.onBatchProgressListener = { remaining, newItemSaved ->
             if (isAdded) {
                 updatePreloadButton(remaining)
-                if (newReelSaved) {
+                if (newItemSaved) {
                     val ctx = context
                     if (ctx != null) {
                         val updatedCount = ReelCacheManager.getCachedReels(ctx).size
                         val sizeMb = String.format(Locale.US, "%.1f", ReelCacheManager.getTotalSizeMB(ctx))
-                        statsText.text = "$updatedCount Reels • $sizeMb MB"
+                        statsText.text = "$updatedCount Items • $sizeMb MB"
                         if (reelFiles.isEmpty()) {
                             reloadAndPlay(showShuffleToast = false)
                         }
                     }
-                    if (remaining == 0) {
+                    if (remaining == 0 && ReelCacheManager.getBatchRemaining() == 0) {
                         findWebFragment()?.stopAutoPreload()
-                        Toast.makeText(context, "10 Reels cached! Tap Refresh to view all.", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
+        }
+
+        view.findViewById<Button>(R.id.btn_stories).setOnClickListener {
+            showAnonymousStoryDialog()
         }
 
         preloadTenButton.setOnClickListener {
@@ -92,7 +106,7 @@ class CacheFragment : Fragment() {
             } else if (webFragment != null) {
                 ReelCacheManager.startBatchPreload(10)
                 webFragment.startAutoPreload10()
-                Toast.makeText(ctx, "Loading 10 Reels ahead into cache...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(ctx, "Loading 10 unseen Reels into cache...", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(ctx, "Open Instagram tab first, then tap 10+", Toast.LENGTH_SHORT).show()
             }
@@ -102,7 +116,7 @@ class CacheFragment : Fragment() {
             val ctx = context ?: return@setOnClickListener
             reloadAndPlay(showShuffleToast = true)
             if (reelFiles.isEmpty()) {
-                Toast.makeText(ctx, "No cached Reels to shuffle", Toast.LENGTH_SHORT).show()
+                Toast.makeText(ctx, "No cached items to shuffle", Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -125,6 +139,35 @@ class CacheFragment : Fragment() {
         })
 
         return view
+    }
+
+    private fun showAnonymousStoryDialog() {
+        val ctx = context ?: return
+        val webFragment = findWebFragment()
+        if (webFragment == null) {
+            Toast.makeText(ctx, "Open Instagram tab first", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val input = EditText(ctx).apply {
+            hint = "Enter @username (or leave blank for Home tray)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setPadding(48, 32, 48, 32)
+        }
+
+        AlertDialog.Builder(ctx)
+            .setTitle("Anonymous Story Downloader")
+            .setMessage("Fetch stories directly without opening them or appearing in their Seen list:")
+            .setView(input)
+            .setPositiveButton("Fetch User") { _, _ ->
+                val user = input.text.toString().trim()
+                webFragment.fetchStoriesAnonymously(user)
+            }
+            .setNeutralButton("All Tray Stories") { _, _ ->
+                webFragment.fetchStoriesAnonymously("")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun findWebFragment(): WebFragment? {
@@ -168,10 +211,10 @@ class CacheFragment : Fragment() {
         val ctx = context ?: return
         updatePreloadButton(ReelCacheManager.getBatchRemaining())
         val fetched = ReelCacheManager.getCachedReels(ctx)
-        reelFiles = if (fetched.size > 1) fetched.shuffled() else fetched
+        reelFiles = if (showShuffleToast && fetched.size > 1) fetched.shuffled() else fetched
 
         val sizeMb = String.format(Locale.US, "%.1f", ReelCacheManager.getTotalSizeMB(ctx))
-        statsText.text = "${reelFiles.size} Reels • $sizeMb MB"
+        statsText.text = "${reelFiles.size} Items • $sizeMb MB"
 
         if (reelFiles.isEmpty()) {
             emptyText.visibility = View.VISIBLE
@@ -190,13 +233,39 @@ class CacheFragment : Fragment() {
         }
 
         if (showShuffleToast) {
-            Toast.makeText(ctx, "Shuffled ${reelFiles.size} Reels", Toast.LENGTH_SHORT).show()
+            Toast.makeText(ctx, "Shuffled ${reelFiles.size} items", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun playAtPosition(position: Int) {
         if (position < 0 || position >= reelFiles.size) return
         val ctx = context ?: return
+        val file = reelFiles[position]
+
+        val recyclerView = viewPager.getChildAt(0) as? RecyclerView ?: return
+        for (i in 0 until recyclerView.childCount) {
+            val holder = recyclerView.getChildViewHolder(recyclerView.getChildAt(i)) as? ReelViewHolder
+            holder?.playerView?.player = null
+            holder?.pausedBadge?.visibility = View.GONE
+        }
+
+        val currentHolder = recyclerView.findViewHolderForAdapterPosition(position) as? ReelViewHolder ?: return
+
+        // Photo Story (.jpg): show static image without ExoPlayer
+        if (file.name.endsWith(".jpg")) {
+            pausePlayback()
+            currentPosition = position
+            currentHolder.playerView.visibility = View.INVISIBLE
+            currentHolder.storyImageView.visibility = View.VISIBLE
+            val bmp = BitmapFactory.decodeFile(file.absolutePath)
+            currentHolder.storyImageView.setImageBitmap(bmp)
+            setKeepScreenOn(true)
+            return
+        }
+
+        // Video Story or Reel (.mp4)
+        currentHolder.storyImageView.visibility = View.GONE
+        currentHolder.playerView.visibility = View.VISIBLE
 
         if (player == null) {
             player = ExoPlayer.Builder(ctx).build().apply {
@@ -209,27 +278,17 @@ class CacheFragment : Fragment() {
             }
         }
 
-        val recyclerView = viewPager.getChildAt(0) as? RecyclerView ?: return
-        for (i in 0 until recyclerView.childCount) {
-            val holder = recyclerView.getChildViewHolder(recyclerView.getChildAt(i)) as? ReelViewHolder
-            holder?.playerView?.player = null
-            holder?.pausedBadge?.visibility = View.GONE
+        currentHolder.playerView.player = player
+        if (currentPosition != position) {
+            currentPosition = position
+            player?.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+            player?.prepare()
         }
-
-        val currentHolder = recyclerView.findViewHolderForAdapterPosition(position) as? ReelViewHolder
-        if (currentHolder != null) {
-            currentHolder.playerView.player = player
-            if (currentPosition != position) {
-                currentPosition = position
-                player?.setMediaItem(MediaItem.fromUri(Uri.fromFile(reelFiles[position])))
-                player?.prepare()
-            }
-            player?.volume = if (isMuted) 0f else 1f
-            player?.setPlaybackSpeed(currentSpeed)
-            player?.playWhenReady = true
-            setKeepScreenOn(true)
-            startProgressUpdater()
-        }
+        player?.volume = if (isMuted) 0f else 1f
+        player?.setPlaybackSpeed(currentSpeed)
+        player?.playWhenReady = true
+        setKeepScreenOn(true)
+        startProgressUpdater()
     }
 
     private fun startProgressUpdater() {
@@ -243,7 +302,9 @@ class CacheFragment : Fragment() {
 
     private fun updateActiveReelProgress() {
         val p = player ?: return
-        if (currentPosition < 0 || isUserScrubbing) return
+        if (currentPosition < 0 || currentPosition >= reelFiles.size || isUserScrubbing) return
+        if (reelFiles[currentPosition].name.endsWith(".jpg")) return
+
         val recyclerView = viewPager.getChildAt(0) as? RecyclerView ?: return
         val holder = recyclerView.findViewHolderForAdapterPosition(currentPosition) as? ReelViewHolder ?: return
 
@@ -300,6 +361,7 @@ class CacheFragment : Fragment() {
 
     override fun onDestroyView() {
         ReelCacheManager.onBatchProgressListener = null
+        ReelCacheManager.onStoryStatusListener = null
         releasePlayer()
         super.onDestroyView()
     }
@@ -316,13 +378,47 @@ class CacheFragment : Fragment() {
         override fun onBindViewHolder(holder: ReelViewHolder, position: Int) {
             val file = files[position]
             val kb = file.length() / 1024
-            holder.infoText.text = "#${position + 1} • ${kb} KB • ${dateFormat.format(Date(file.lastModified()))}"
-            holder.timeText.text = "0:00 / 0:00"
-            holder.seekBar.progress = 0
+            val isStory = file.name.startsWith("story_")
+            val isImage = file.name.endsWith(".jpg")
+
+            val tag = if (isStory) {
+                val parts = file.nameWithoutExtension.split("_")
+                val user = parts.getOrNull(1) ?: "story"
+                "STORY @$user • "
+            } else {
+                ""
+            }
+
+            holder.infoText.text = "$tag#${position + 1} • ${kb} KB • ${dateFormat.format(Date(file.lastModified()))}"
             holder.pausedBadge.visibility = View.GONE
+
+            if (isImage) {
+                holder.storyImageView.visibility = View.VISIBLE
+                holder.playerView.visibility = View.INVISIBLE
+                holder.storyImageView.setImageBitmap(BitmapFactory.decodeFile(file.absolutePath))
+                holder.timeText.text = "PHOTO STORY"
+                holder.seekBar.visibility = View.INVISIBLE
+                holder.muteButton.visibility = View.GONE
+                holder.speedButton.visibility = View.GONE
+            } else {
+                holder.storyImageView.visibility = View.GONE
+                holder.playerView.visibility = View.VISIBLE
+                holder.timeText.text = "0:00 / 0:00"
+                holder.seekBar.visibility = View.VISIBLE
+                holder.seekBar.progress = 0
+                holder.muteButton.visibility = View.VISIBLE
+                holder.speedButton.visibility = View.VISIBLE
+            }
 
             holder.muteButton.text = if (isMuted) "🔇" else "🔊"
             holder.speedButton.text = formatSpeedLabel(currentSpeed)
+
+            holder.saveButton.setOnClickListener {
+                val ctx = holder.itemView.context
+                val ok = ReelCacheManager.saveToGallery(ctx, file)
+                val msg = if (ok) "Saved to Gallery (OfflineInsta)" else "Failed to save to Gallery"
+                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+            }
 
             holder.muteButton.setOnClickListener {
                 isMuted = !isMuted
@@ -368,6 +464,7 @@ class CacheFragment : Fragment() {
             })
 
             holder.itemView.setOnClickListener {
+                if (isImage) return@setOnClickListener
                 val p = player ?: return@setOnClickListener
                 if (p.isPlaying) {
                     p.pause()
@@ -394,9 +491,11 @@ class CacheFragment : Fragment() {
 
     class ReelViewHolder(view: View) : RecyclerView.ViewHolder(view) {
         val playerView: PlayerView = view.findViewById(R.id.player_view)
+        val storyImageView: ImageView = view.findViewById(R.id.story_image_view)
         val infoText: TextView = view.findViewById(R.id.reel_info_text)
         val timeText: TextView = view.findViewById(R.id.reel_time_text)
         val seekBar: SeekBar = view.findViewById(R.id.reel_seekbar)
+        val saveButton: TextView = view.findViewById(R.id.btn_reel_save)
         val muteButton: TextView = view.findViewById(R.id.btn_reel_mute)
         val speedButton: TextView = view.findViewById(R.id.btn_reel_speed)
         val pausedBadge: TextView = view.findViewById(R.id.paused_badge)
