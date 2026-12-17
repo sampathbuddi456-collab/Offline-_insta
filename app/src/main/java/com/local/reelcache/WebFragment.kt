@@ -347,12 +347,15 @@ class WebFragment : Fragment() {
                 try { window.ReelBridge.onSeenVideoUrl(clean); } catch (e) {}
             }
 
-            function isStoryEndpoint(url) {
+            function isStoryEndpoint(url, text) {
                 var u = (url || '').toLowerCase();
+                var t = text || '';
                 return window.location.pathname.indexOf('/stories/') !== -1 ||
                        u.indexOf('reels_media') !== -1 ||
                        u.indexOf('reels_tray') !== -1 ||
-                       u.indexOf('/story/') !== -1;
+                       u.indexOf('/story/') !== -1 ||
+                       t.indexOf('xdt_api__v1__feed__reels_media') !== -1 ||
+                       t.indexOf('"reels_media"') !== -1;
             }
 
             function extractUrlsFromText(text, sourceUrl) {
@@ -362,7 +365,7 @@ class WebFragment : Fragment() {
                 var pathMatch = window.location.pathname.match(/^\/stories\/([^\/]+)/);
                 var defaultOwner = pathMatch ? pathMatch[1] : (window.__ghostStoryOwner || 'story');
 
-                if (isStoryEndpoint(sourceUrl) &&
+                if (isStoryEndpoint(sourceUrl, text) &&
                     (text.indexOf('reels_media') !== -1 || text.indexOf('video_versions') !== -1 || text.indexOf('image_versions2') !== -1)) {
                     var cleanedText = text.replace(/^for\s*\(\s*;\s*;\s*\)\s*;?\s*/, '');
                     var lines = cleanedText.split('\n');
@@ -409,6 +412,7 @@ class WebFragment : Fragment() {
                     if (opts.headers && opts.headers['x-ig-www-claim']) window.__igWwwClaim = opts.headers['x-ig-www-claim'];
                     var bodyStr = typeof opts.body === 'string' ? opts.body : '';
                     if (isStorySeenRequest(reqUrl, bodyStr)) {
+                        try { window.ReelBridge.onStoryStatus('Ghost Mode: blocked seen'); } catch (e) {}
                         return Promise.resolve(new Response('{"status":"ok"}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
                     }
                     return origFetch.apply(this, arguments).then(function(response) {
@@ -437,6 +441,7 @@ class WebFragment : Fragment() {
                 XMLHttpRequest.prototype.send = function(body) {
                     var bodyStr = typeof body === 'string' ? body : '';
                     if (isStorySeenRequest(this.__reqUrl, bodyStr)) {
+                        try { window.ReelBridge.onStoryStatus('Ghost Mode: blocked seen'); } catch (e) {}
                         try {
                             Object.defineProperty(this, 'status', { value: 200 });
                             Object.defineProperty(this, 'readyState', { value: 4 });
@@ -663,11 +668,20 @@ class WebFragment : Fragment() {
     override fun onHiddenChanged(hidden: Boolean) {
         super.onHiddenChanged(hidden)
         val wv = webView ?: return
-        wv.onResume(); wv.resumeTimers()
         wv.evaluateJavascript("window.__webTabVisible = ${!hidden};", null)
-        if (!hidden) {
+        if (hidden) {
+            if (ReelCacheManager.getBatchRemaining() == 0 && activeGhostUser.isEmpty()) {
+                wv.evaluateJavascript("var videos = document.querySelectorAll('video'); for (var i = 0; i < videos.length; i++) { videos[i].pause(); videos[i].muted = true; }", null)
+            }
+        } else {
+            wv.onResume(); wv.resumeTimers()
             wv.evaluateJavascript("var videos = document.querySelectorAll('video'), vh = window.innerHeight || 640; for (var i = 0; i < videos.length; i++) { var v = videos[i], r = v.getBoundingClientRect(); if (r.height > 150 && r.bottom > 150 && r.top < vh - 150) { v.muted = false; v.volume = 1.0; v.__unmuteBtnChecked = false; if (v.paused) v.play().catch(function() {}); break; } }", null)
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        webView?.evaluateJavascript("var videos = document.querySelectorAll('video'); for (var i = 0; i < videos.length; i++) { videos[i].pause(); videos[i].muted = true; }", null)
     }
 
     fun startAutoPreload10() {
