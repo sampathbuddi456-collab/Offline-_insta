@@ -85,7 +85,7 @@ object ReelCacheManager {
 
     private val pendingVideos = ConcurrentHashMap<String, PendingTrack>()
     private val pendingAudios = ConcurrentHashMap<String, PendingTrack>()
-        fun startBatchPreload(count: Int = 10) {
+    fun startBatchPreload(count: Int = 10) {
         batchRemaining.set(count)
         notifyBatchProgress(newReelSaved = false)
     }
@@ -188,7 +188,7 @@ object ReelCacheManager {
             }
         }
     }
-        fun enqueueStoryDownload(
+    fun enqueueStoryDownload(
         context: Context,
         rawUrl: String,
         userAgent: String,
@@ -203,7 +203,10 @@ object ReelCacheManager {
         val fileId = "story_${safeUser}_$hash"
         val targetFile = File(getCacheFolder(context), "$fileId.$ext")
 
-        if (targetFile.exists() && targetFile.length() > MIN_IMAGE_BYTES) return
+        val alreadyExists = getCacheFolder(context).listFiles { f ->
+            f.name.startsWith("story_") && f.name.endsWith("_$hash.$ext") && f.length() > MIN_IMAGE_BYTES
+        }?.isNotEmpty() == true
+        if (alreadyExists) return
         if (inFlight.putIfAbsent(fileId, true) != null) return
 
         val appContext = context.applicationContext
@@ -318,7 +321,7 @@ object ReelCacheManager {
             }
         }
     }
-        private fun triggerRetryForSilentTrack(context: Context, failedId: String) {
+    private fun triggerRetryForSilentTrack(context: Context, failedId: String) {
         if (isIdSeen(context, failedId)) return
         val attempts = retryCounts.getOrDefault(failedId, 0)
         if (attempts >= MAX_SILENT_RETRIES) return
@@ -420,7 +423,7 @@ object ReelCacheManager {
             Unit
         }
     }
-        private fun attachAudioToSavedSilentReel(context: Context, audioFile: File, audioDurationMs: Long): Boolean {
+    private fun attachAudioToSavedSilentReel(context: Context, audioFile: File, audioDurationMs: Long): Boolean {
         if (audioDurationMs <= 0L) return false
         val recentCutoff = System.currentTimeMillis() - 15 * 60 * 1000L
         val rawFiles = getCacheFolder(context).listFiles { file ->
@@ -518,7 +521,6 @@ object ReelCacheManager {
         pendingVideos.values.filter { it.timestamp < cutoff }.forEach { pendingVideos.remove(it.id); it.file.delete() }
         pendingAudios.values.filter { it.timestamp < cutoff }.forEach { pendingAudios.remove(it.id); it.file.delete() }
     }
-
     @SuppressLint("WrongConstant")
     private fun muxTracks(videoFile: File, audioFile: File, outputFile: File): Boolean {
         val videoExtractor = MediaExtractor()
