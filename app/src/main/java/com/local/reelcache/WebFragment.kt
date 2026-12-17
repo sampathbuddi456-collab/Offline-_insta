@@ -300,6 +300,7 @@ class WebFragment : Fragment() {
                     if (saved === 0 && userId) {
                         try {
                             var mediaRes = await fetch('https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=' + encodeURIComponent(userId), { headers: igHeaders(), credentials: 'include' });
+                            window.ReelBridge.onStoryStatus('API1 status: ' + mediaRes.status);
                             if (mediaRes.ok) saved += findStoryItemsDeep(await mediaRes.json(), cleanUser || label, 0, []);
                         } catch (e1) {}
                     }
