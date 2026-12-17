@@ -298,7 +298,11 @@ class StoriesFragment : Fragment() {
 
         override fun onBindViewHolder(holder: StoryViewHolder, position: Int) {
             val file = files[position]
-            val user = file.nameWithoutExtension.split("_").getOrNull(1) ?: "story"
+            val user = file.nameWithoutExtension
+                .removePrefix("story_")
+                .substringBeforeLast("_")
+                .ifEmpty { "story" }
+
             val isImage = file.name.endsWith(".jpg")
 
             holder.infoText.text = "@$user • ${position + 1}/${files.size} • ${dateFormat.format(Date(file.lastModified()))}"
