@@ -312,6 +312,8 @@ object ReelCacheManager {
                         } else {
                             val completeDownload = expectedLength <= 0L || tempFile.length() >= expectedLength
                             if (completeDownload && tempFile.length() > MIN_AUDIO_BYTES) {
+                                addDailyUsedBytes(appContext, tempFile.length())
+                                DownloadForegroundService.update(appContext)
                                 processDownloadedTrack(appContext, fileId, tempFile)
                             } else {
                                 tempFile.delete()
