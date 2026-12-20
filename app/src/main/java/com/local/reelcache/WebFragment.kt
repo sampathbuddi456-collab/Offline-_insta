@@ -398,7 +398,9 @@ class WebFragment : Fragment() {
             null
         )
     }
-
+    
+    fun loadStoryTrayUsers() {}
+    fun fetchStoriesAnonymously(username: String, userId: String = "") {}
     fun canGoBack(): Boolean = webView?.canGoBack() == true
     fun goBack() { webView?.goBack() }
 
