@@ -260,7 +260,12 @@ object ReelCacheManager {
 
         val maxLimit = if (batchRemaining.get() > 0) BATCH_MAX_IN_FLIGHT else NORMAL_MAX_IN_FLIGHT
         if (inFlight.size >= maxLimit) return
-
+        if (isDataLimitReached(context)) {
+            stopBatchPreload()
+            DownloadForegroundService.stop(context)
+            return
+        }
+        
         val cleanUrl = stripByteRange(rawUrl)
         val fileId = hashUrlPath(cleanUrl)
         if (isIdSeen(context, fileId)) return
