@@ -705,3 +705,47 @@ object ReelCacheManager {
         return digest.take(12).joinToString("") { "%02x".format(it) }
     }
 }
+
+    private const val KEY_DATA_LIMIT_MB = "daily_data_limit_mb"
+    private const val KEY_DAILY_BYTES = "daily_used_bytes"
+    private const val KEY_DAILY_DATE = "daily_used_date"
+
+    private fun todayKey(): String {
+        val cal = java.util.Calendar.getInstance()
+        return "${cal.get(java.util.Calendar.YEAR)}-${cal.get(java.util.Calendar.DAY_OF_YEAR)}"
+    }
+
+    fun getDataLimitMB(context: Context): Int {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt(KEY_DATA_LIMIT_MB, 100)
+    }
+
+    fun setDataLimitMB(context: Context, limitMb: Int) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt(KEY_DATA_LIMIT_MB, limitMb).apply()
+        DownloadForegroundService.update(context)
+    }
+
+    fun getDailyUsedBytes(context: Context): Long {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedDate = prefs.getString(KEY_DAILY_DATE, "")
+        if (savedDate != todayKey()) {
+            prefs.edit().putString(KEY_DAILY_DATE, todayKey()).putLong(KEY_DAILY_BYTES, 0L).apply()
+            return 0L
+        }
+        return prefs.getLong(KEY_DAILY_BYTES, 0L)
+    }
+
+    fun getDailyUsedMB(context: Context): Double = getDailyUsedBytes(context) / (1024.0 * 1024.0)
+
+    fun addDailyUsedBytes(context: Context, bytes: Long) {
+        if (bytes <= 0L) return
+        val current = getDailyUsedBytes(context)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_DAILY_DATE, todayKey()).putLong(KEY_DAILY_BYTES, current + bytes).apply()
+    }
+
+    fun isDataLimitReached(context: Context): Boolean {
+        val limitMb = getDataLimitMB(context)
+        if (limitMb <= 0) return false
+        return getDailyUsedBytes(context) >= limitMb * 1024L * 1024L
+    }
+}
