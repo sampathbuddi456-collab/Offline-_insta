@@ -8,6 +8,7 @@
 
     <application
         android:allowBackup="true"
+        android:icon="@drawable/ic_launcher"
         android:label="Instagram Offline"
         android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.NoActionBar"
