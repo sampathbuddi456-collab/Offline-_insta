@@ -28,13 +28,21 @@ class WebFragment : Fragment() {
 
     private val batchPollHandler = Handler(Looper.getMainLooper())
     private var stalledPollCount = 0
-    private var totalReloadAttempts = 0
     private var lastCapturedAtMs = 0L
 
     private val batchPollRunnable = object : Runnable {
         override fun run() {
             val wv = webView ?: return
-            if (ReelCacheManager.getBatchRemaining() <= 0 || totalReloadAttempts >= 6) {
+            val ctx = context ?: return
+
+            if (ReelCacheManager.isDataLimitReached(ctx)) {
+                ReelCacheManager.stopBatchPreload()
+                stopAutoPreload()
+                DownloadForegroundService.stop(ctx)
+                return
+            }
+
+            if (ReelCacheManager.getBatchRemaining() <= 0) {
                 stopAutoPreload()
                 return
             }
@@ -50,7 +58,6 @@ class WebFragment : Fragment() {
             // If 8 consecutive polls (~24s) capture nothing, reload /reels/ to unstick pagination
             if (stalledPollCount >= 8) {
                 stalledPollCount = 0
-                totalReloadAttempts++
                 lastCapturedAtMs = System.currentTimeMillis()
                 wv.loadUrl("https://www.instagram.com/reels/")
                 batchPollHandler.postDelayed(this, 3500L)
@@ -90,9 +97,6 @@ class WebFragment : Fragment() {
                             }
                         }
                         if (!advanced) window.scrollBy(0, vh);
-                        try {
-                            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true }));
-                        } catch (e) {}
                     }
                     if (!window.__webTabVisible) {
                         var allVids = document.querySelectorAll('video');
@@ -361,17 +365,29 @@ class WebFragment : Fragment() {
 
     override fun onPause() {
         super.onPause()
-        webView?.evaluateJavascript(
-            "var v = document.querySelectorAll('video'); for (var i = 0; i < v.length; i++) { v[i].pause(); v[i].muted = true; }",
-            null
-        )
+        val ctx = context
+        val keepRunning = ctx != null &&
+            ReelCacheManager.getBatchRemaining() > 0 &&
+            !ReelCacheManager.isDataLimitReached(ctx)
+        if (!keepRunning) {
+            webView?.evaluateJavascript(
+                "var v = document.querySelectorAll('video'); for (var i = 0; i < v.length; i++) { v[i].pause(); v[i].muted = true; }",
+                null
+            )
+        }
     }
 
     fun startAutoPreload10() {
         val wv = webView ?: return
+        val ctx = context ?: return
+        if (ReelCacheManager.isDataLimitReached(ctx)) {
+            ReelCacheManager.stopBatchPreload()
+            DownloadForegroundService.stop(ctx)
+            return
+        }
+
         batchPollHandler.removeCallbacks(batchPollRunnable)
         stalledPollCount = 0
-        totalReloadAttempts = 0
         lastCapturedAtMs = System.currentTimeMillis()
 
         wv.onResume()
@@ -391,16 +407,16 @@ class WebFragment : Fragment() {
 
     fun stopAutoPreload() {
         stalledPollCount = 0
-        totalReloadAttempts = 0
         batchPollHandler.removeCallbacks(batchPollRunnable)
         webView?.evaluateJavascript(
             "window.__batchPreloadActive = false; if (${inBackgroundMode}) { var v = document.querySelectorAll('video'); for (var i = 0; i < v.length; i++) { v[i].pause(); v[i].muted = true; } }",
             null
         )
     }
-    
+
     fun loadStoryTrayUsers() {}
     fun fetchStoriesAnonymously(username: String, userId: String = "") {}
+
     fun canGoBack(): Boolean = webView?.canGoBack() == true
     fun goBack() { webView?.goBack() }
 
