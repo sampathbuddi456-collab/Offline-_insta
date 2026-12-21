@@ -265,7 +265,7 @@ object ReelCacheManager {
             DownloadForegroundService.stop(context)
             return
         }
-        
+
         val cleanUrl = stripByteRange(rawUrl)
         val fileId = hashUrlPath(cleanUrl)
         if (isIdSeen(context, fileId)) return
@@ -630,7 +630,6 @@ object ReelCacheManager {
         val bytes = getCachedReels(context).sumOf { it.length() }
         return bytes / (1024.0 * 1024.0)
     }
-
     fun saveToGallery(context: Context, file: File): Boolean {
         if (!file.exists()) return false
         val isImage = file.name.endsWith(".jpg")
@@ -704,7 +703,6 @@ object ReelCacheManager {
         val digest = MessageDigest.getInstance("SHA-256").digest(pathPart.toByteArray())
         return digest.take(12).joinToString("") { "%02x".format(it) }
     }
-}
 
     private const val KEY_DATA_LIMIT_MB = "daily_data_limit_mb"
     private const val KEY_DAILY_BYTES = "daily_used_bytes"
