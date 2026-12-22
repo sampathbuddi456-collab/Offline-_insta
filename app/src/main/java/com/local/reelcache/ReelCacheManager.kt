@@ -746,4 +746,15 @@ object ReelCacheManager {
         if (limitMb <= 0) return false
         return getDailyUsedBytes(context) >= limitMb * 1024L * 1024L
     }
+    fun deleteReel(context: Context, file: File): Boolean {
+        val fileId = file.nameWithoutExtension
+        recordSeenId(context, fileId)
+        val deleted = try {
+            if (file.exists()) file.delete() else false
+        } catch (_: Exception) {
+            false
+        }
+        BackupManager.autoBackup(context)
+        return deleted
+    }
 }
